@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# PGIPGuard - management console for the PasarGuard IP Guard bot
+# Template file: __APP_DIR__ is replaced with the real path at install time.
+set -Eeuo pipefail
+
+APP_DIR=__APP_DIR__
+UNIT="pasarguard-ip-guard.service"
+ENV_FILE="$APP_DIR/.env"
+CLI_PATH="/usr/local/bin/PGIPGuard"
+SUDOERS_FILE="/etc/sudoers.d/pgipguard-service"
+SYSTEMCTL_PATH="/usr/bin/systemctl"
+
+if [ "$EUID" -eq 0 ] && [ ! -f "$ENV_FILE" ]; then
+  echo "Config file not found: $ENV_FILE" >&2
+  echo "Install the bot first: sudo bash install.sh" >&2
+  exit 1
+fi
+
+# ---------- helpers ----------
+require_root() {
+  [ "$EUID" -eq 0 ] && return 0
+  echo "This option requires root. Open the console with sudo PGIPGuard." >&2
+  return 1
+}
+
+control_service() {
+  local action="$1"
+  if [ "$EUID" -eq 0 ]; then
+    "$SYSTEMCTL_PATH" "$action" "$UNIT"
+  elif ! sudo -n -- "$SYSTEMCTL_PATH" "$action" "$UNIT"; then
+    echo "Could not $action $UNIT. Check the error above and the configured Linux operator." >&2
+    return 1
+  fi
+}
+
+get_env() { sed -n "s|^$1=||p" "$ENV_FILE" 2>/dev/null | head -n 1 || true; }
+set_env() {
+  local k="$1" v="$2" esc
+  esc=$(printf '%s' "$v" | sed -e 's/[\\&|]/\\&/g')
+  if grep -q "^${k}=" "$ENV_FILE" 2>/dev/null; then
+    sed -i "s|^${k}=.*|${k}=${esc}|" "$ENV_FILE"
+  else
+    printf '%s=%s\n' "$k" "$v" >> "$ENV_FILE"
+  fi
+  chmod 600 "$ENV_FILE"
+}
+
+mask() {
+  local s="$1" n
+  n=${#s}
+  if [ "$n" -le 8 ]; then printf '****'
+  else printf '%s%s%s' "${s:0:4}" "$(printf '%*s' $((n - 8)) '' | tr ' ' '*')" "${s: -4}"
+  fi
+}
+
+db_path() {
+  local db
+  db="$(get_env GUARD_DB)"
+  [ -n "$db" ] || return 1
+  case "$db" in /*) ;; *) db="$APP_DIR/$db";; esac
+  [ -f "$db" ] || return 1
+  printf '%s' "$db"
+}
+
+db_has_panel_override() {
+  local db n
+  db="$(db_path)" || return 1
+  command -v sqlite3 >/dev/null 2>&1 || return 1
+  n="$(sqlite3 "$db" "SELECT COUNT(*) FROM settings WHERE key IN ('panel_url','panel_api_key');" 2>/dev/null || echo 0)"
+  [ "${n:-0}" -gt 0 ] 2>/dev/null
+}
+
+restart_bot() {
+  control_service restart || return 0
+  sleep 2
+  if systemctl is-active --quiet "$UNIT"; then
+    echo "OK: service restarted and active."
+  else
+    echo "Warning: service is not active. Recent logs:" >&2
+    journalctl -u "$UNIT" -n 30 --no-pager | tail -n 15 >&2 || true
+  fi
+}
+
+# ---------- actions ----------
+do_status() {
+  systemctl --no-pager status "$UNIT" || true
+}
+
+do_start() { control_service start || return 0; sleep 1; systemctl is-active --quiet "$UNIT" && echo "OK: started." || echo "Warning: failed to start; see: journalctl -u $UNIT -n 30"; }
+do_stop()  { control_service stop || return 0; systemctl is-active --quiet "$UNIT" && echo "Warning: still active." || echo "OK: stopped."; }
+do_restart(){ restart_bot; }
+do_logs()  { journalctl -u "$UNIT" -n 80 --no-pager; }
+do_logs_live(){ echo "(live log; press q to return)"; journalctl -u "$UNIT" -n 20 -f; }
+
+show_config() {
+  echo "================ Current configuration ================"
+  echo "Install dir       : $APP_DIR"
+  echo "Version           : $(cat "$APP_DIR/VERSION" 2>/dev/null || echo '?')"
+  echo "Service status    : $(systemctl is-active "$UNIT" 2>/dev/null || echo '?') / start on boot: $(systemctl is-enabled "$UNIT" 2>/dev/null || echo '?')"
+  echo "TELEGRAM_BOT_TOKEN: $(mask "$(get_env TELEGRAM_BOT_TOKEN)")"
+  echo "TELEGRAM_ADMIN_IDS: $(get_env TELEGRAM_ADMIN_IDS)"
+  echo "GUARD_DB          : $(get_env GUARD_DB)"
+  echo "Panel config      : stored in the bot database with /setpanel (never set by installer or console)"
+  if db_has_panel_override; then
+    echo "                    current values: /setpanel is set (show them with /panel in Telegram)"
+  else
+    echo "                    current values: /panel in Telegram shows 'not set' until you send /setpanel"
+  fi
+  if [ -n "$(get_env PG_BASE_URL)" ] || [ -n "$(get_env PG_API_KEY)" ]; then
+    echo "                    legacy PG_BASE_URL/PG_API_KEY still in .env: remove them and use /setpanel"
+  fi
+  echo "======================================================="
+}
+
+change_token() {
+  local t
+  read -r -s -p "New bot token (hidden input): " t; echo
+  [ -n "$t" ] || { echo "Cancelled."; return; }
+  if [[ ! "$t" =~ ^[0-9]{5,}:[A-Za-z0-9_-]{20,}$ ]]; then
+    echo "Note: this does not look like a bot token (digits:KEY); saved anyway."
+  fi
+  set_env TELEGRAM_BOT_TOKEN "$t"
+  echo "Saved; restarting the bot to apply..."
+  restart_bot
+}
+
+change_admins() {
+  local a
+  read -r -p "Admin numeric Telegram IDs, comma separated (e.g. 111,222): " a
+  a="$(echo "$a" | tr -d ' ')"
+  if [[ ! "$a" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+    echo "Invalid value; digits and commas only. Cancelled."
+    return
+  fi
+  set_env TELEGRAM_ADMIN_IDS "$a"
+  echo "Saved; restarting the bot to apply..."
+  restart_bot
+}
+
+do_uninstall() {
+  read -r -p "Stop and remove the service and the PGIPGuard command? [y/N] " ok
+  [[ "${ok:-}" =~ ^[yY]$ ]] || { echo "Cancelled."; return; }
+  systemctl disable --now "$UNIT" 2>/dev/null || true
+  rm -f "/etc/systemd/system/$UNIT"
+  systemctl daemon-reload
+  rm -f "$CLI_PATH"
+  rm -f -- "$SUDOERS_FILE"
+  echo "OK: service and PGIPGuard command removed."
+  read -r -p "Delete the install directory $APP_DIR as well? [y/N] " ok
+  if [[ "${ok:-}" =~ ^[yY]$ ]]; then
+    if [ -n "$APP_DIR" ] && [ "$APP_DIR" != "/" ] && [ -d "$APP_DIR" ]; then
+      rm -rf "$APP_DIR"
+      echo "OK: install directory deleted."
+    else
+      echo "Refused: invalid path, directory not deleted."
+    fi
+  fi
+}
+
+show_version() {
+  echo "Installed version: $(cat "$APP_DIR/VERSION" 2>/dev/null || echo 'unknown')"
+  echo "Install dir      : $APP_DIR"
+  echo "bot.py modified  : $(stat -c %y "$APP_DIR/bot.py" 2>/dev/null | cut -d. -f1 || echo '?')"
+}
+
+# ---------- menu ----------
+while true; do
+  echo
+  echo "+==================================================+"
+  echo "|       PGIPGuard - bot management console         |"
+  echo "| Status: $(systemctl is-active "$UNIT" 2>/dev/null || echo '?')  |  Version: $(cat "$APP_DIR/VERSION" 2>/dev/null || echo '?')"
+  echo "+==================================================+"
+  echo "  1) Show service status"
+  echo "  2) Start bot"
+  echo "  3) Stop bot"
+  echo "  4) Restart bot"
+  echo "  5) Show last 80 log lines"
+  echo "  6) Follow logs live (press q to quit)"
+  echo "  7) Show current configuration"
+  echo "  8) Change bot token"
+  echo "  9) Change admin Telegram IDs"
+  echo " 10) Show version"
+  echo " 11) Uninstall completely"
+  echo "  0) Exit"
+  echo "+==================================================+"
+  echo "  Panel URL and API key are changed ONLY inside the bot: /setpanel https://panel.example.com pg_key_xxx"
+  read -r -p "Choice: " choice </dev/tty || exit 0
+  case "$choice" in
+    1) do_status;;
+    2) do_start;;
+    3) do_stop;;
+    4) do_restart;;
+    5) do_logs;;
+    6) do_logs_live;;
+    7) if require_root; then show_config; fi;;
+    8) if require_root; then change_token; fi;;
+    9) if require_root; then change_admins; fi;;
+    10) show_version;;
+    11) if require_root; then do_uninstall; exit 0; fi;;
+    0|q|Q) exit 0;;
+    *) echo "Invalid choice."; sleep 1;;
+  esac
+done

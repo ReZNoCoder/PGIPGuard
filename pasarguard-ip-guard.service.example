@@ -1,0 +1,18 @@
+[Unit]
+Description=PasarGuard IP Guard Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_LINUX_USERNAME
+WorkingDirectory=/opt/pasarguard-ip-guard
+ExecStart=/opt/pasarguard-ip-guard/.venv/bin/python /opt/pasarguard-ip-guard/bot.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
