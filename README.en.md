@@ -1,4 +1,4 @@
-# PGIPGuard — v3.11.0
+# PGIPGuard — v3.12.0
 
 [راهنمای فارسی](README.fa.md) · [MIT license](LICENSE) · [Changelog (Persian)](CHANGELOG.fa.md)
 
@@ -8,10 +8,10 @@ PGIPGuard is a Telegram bot for PasarGuard administrators. It samples IPs report
 
 Use a Linux server with `systemd`, `sudo`, Python 3.10 or newer, and access to Telegram and the panel. Online installation also requires `curl` and `tar`.
 
-This command installs the latest published version, `v3.11.0`:
+This command installs the latest published version:
 
 ```bash
-installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/v3.11.0/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
+installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/main/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
 ```
 
 If you already have the source, run `sudo bash install.sh` from its directory. Enter the `@BotFather` token and the administrator's numeric Telegram user ID when prompted. Separate multiple IDs with commas. The default install directory is `/root/pasarguard-ip-guard`; use `--dir` to change it.
@@ -50,6 +50,8 @@ One device can appear under several IPs when it changes networks. Connections th
 ## Upgrade and development
 
 Put the bot in `/mode dry`, run `PGIPGuard`, and choose **12) Update bot from GitHub (main)**. The menu checks for a newer version and asks for confirmation before upgrading. A non-root account needs `sudo` for this option.
+
+Starting with v3.12.0, choose **13) Switch bot version (published tags)** to install an older or newer tagged version. The list marks the latest release and the installed version. Version switching keeps the management console and existing settings and data available.
 
 If the menu has no update option, download and extract v3.9.0 or newer into a separate directory and run `sudo bash upgrade.sh /root/pasarguard-ip-guard` from there. Substitute your installation path as needed. The script tests the code and backs up managed files and the default data directory before copying files. Back up a custom database path separately. See the [upgrade guide (Persian)](UPGRADE.fa.md) for recovery details.
 

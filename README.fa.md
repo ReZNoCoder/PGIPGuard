@@ -1,6 +1,6 @@
 <div lang="fa" dir="rtl">
 
-# راهنمای PGIPGuard — نسخهٔ 3.11.0
+# راهنمای PGIPGuard — نسخهٔ 3.12.0
 
 <span dir="ltr">[English](README.en.md)</span> · [مجوز MIT](LICENSE) · [تغییرات نسخه‌ها](CHANGELOG.fa.md)
 
@@ -10,12 +10,12 @@
 
 به سرور لینوکسی با <span dir="ltr">`systemd`</span>، دسترسی <span dir="ltr">`sudo`</span>، پایتون ۳.۱۰ یا بالاتر و اتصال به تلگرام و پنل نیاز دارید. نصب آنلاین همچنین به <span dir="ltr">`curl`</span> و <span dir="ltr">`tar`</span> نیاز دارد.
 
-این دستور آخرین نسخهٔ منتشرشده، <span dir="ltr">`v3.11.0`</span>، را نصب می‌کند:
+این دستور آخرین نسخهٔ منتشرشده را نصب می‌کند:
 
 <div dir="ltr">
 
 ```bash
-installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/v3.11.0/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
+installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/main/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
 ```
 
 </div>
@@ -61,6 +61,8 @@ installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/v
 ## ارتقا و توسعه
 
 از نسخهٔ ۳.۹.۰ به بعد، روی سرور <span dir="ltr">`PGIPGuard`</span> را اجرا کنید و گزینهٔ **۱۲** را بزنید. منو شاخهٔ <span dir="ltr">`main`</span> گیت‌هاب را بررسی می‌کند و در صورت وجود نسخهٔ جدیدتر، برای نصب تأیید می‌گیرد. برای نصب‌های قدیمی‌تر و جزئیات پشتیبان‌گیری، [راهنمای ارتقا](UPGRADE.fa.md) را ببینید.
+
+از نسخهٔ ۳.۱۲.۰، گزینهٔ **۱۳** برای انتخاب نسخهٔ بات است. کنار تازه‌ترین نسخه برچسب <span dir="ltr">`Latest release`</span> و کنار نسخهٔ نصب‌شده برچسب <span dir="ltr">`Installed`</span> نمایش داده می‌شود.
 
 برای اجرای تست‌ها، وابستگی‌ها را از <span dir="ltr">`requirements.txt`</span> نصب کنید و از ریشهٔ پروژه <span dir="ltr">`python -m unittest discover -s tests -q`</span> را اجرا کنید.
 

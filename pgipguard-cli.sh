@@ -9,7 +9,10 @@ ENV_FILE="$APP_DIR/.env"
 CLI_PATH="/usr/local/bin/PGIPGuard"
 SUDOERS_FILE="/etc/sudoers.d/pgipguard-service"
 SYSTEMCTL_PATH="/usr/bin/systemctl"
-UPDATE_URL="https://github.com/ReZNoCoder/PGIPGuard/archive/refs/heads/main.tar.gz"
+GITHUB_REPO="ReZNoCoder/PGIPGuard"
+ARCHIVE_URL="https://github.com/$GITHUB_REPO/archive/refs"
+RELEASE_REFS_URL="https://api.github.com/repos/$GITHUB_REPO/git/matching-refs/tags/v"
+VERSION_PATTERN='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 
 if [ "$EUID" -eq 0 ] && [ ! -f "$ENV_FILE" ]; then
   echo "Config file not found: $ENV_FILE" >&2
@@ -164,36 +167,50 @@ show_version() {
   echo "bot.py modified  : $(stat -c %y "$APP_DIR/bot.py" 2>/dev/null | cut -d. -f1 || echo '?')"
 }
 
-do_update() (
-  local installed available workdir answer
-  local version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+installed_version() {
+  local version
   if [ ! -r "$APP_DIR/VERSION" ]; then
     echo "Cannot read the installed version." >&2
-    exit 1
+    return 1
   fi
-  installed="$(<"$APP_DIR/VERSION")"
-  if ! [[ "$installed" =~ $version_pattern ]]; then
+  version="$(<"$APP_DIR/VERSION")"
+  if ! [[ "$version" =~ ^${VERSION_PATTERN}$ ]]; then
     echo "Installed VERSION is invalid." >&2
-    exit 1
+    return 1
   fi
+  printf '%s\n' "$version"
+}
+
+github_download() {
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 --retry 2 "$@"
+}
+
+download_version() {
+  local ref="$1" workdir="$2"
+  if ! github_download "$ARCHIVE_URL/$ref.tar.gz" -o "$workdir/source.tar.gz"; then
+    echo "Could not download the update. Check network access to GitHub." >&2
+    return 1
+  fi
+  mkdir -- "$workdir/source" || return 1
+  if ! tar -xzf "$workdir/source.tar.gz" --strip-components=1 --no-same-owner --no-same-permissions -C "$workdir/source"; then
+    echo "Could not extract the update archive." >&2
+    return 1
+  fi
+  if [ ! -f "$workdir/source/VERSION" ] || [ ! -f "$workdir/source/upgrade.sh" ]; then
+    echo "The update archive does not contain VERSION or upgrade.sh." >&2
+    return 1
+  fi
+}
+
+do_update() (
+  local installed available workdir answer
+  installed="$(installed_version)" || exit 1
   workdir="$(mktemp -d /tmp/pgipguard-update.XXXXXXXX)" || exit 1
   trap 'rm -rf -- "$workdir"' EXIT
-  echo "Checking ReZNoCoder/PGIPGuard (main) for updates..."
-  if ! curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 --retry 2 \
-      "$UPDATE_URL" -o "$workdir/source.tar.gz"; then
-    echo "Could not download the update. Check network access to GitHub." >&2
-    exit 1
-  fi
-  if ! tar -xzf "$workdir/source.tar.gz" --strip-components=1 --no-same-owner --no-same-permissions -C "$workdir"; then
-    echo "Could not extract the update archive." >&2
-    exit 1
-  fi
-  if [ ! -f "$workdir/VERSION" ] || [ ! -f "$workdir/upgrade.sh" ]; then
-    echo "The update archive does not contain VERSION or upgrade.sh." >&2
-    exit 1
-  fi
-  available="$(<"$workdir/VERSION")"
-  if ! [[ "$available" =~ $version_pattern ]]; then
+  echo "Checking $GITHUB_REPO (main) for updates..."
+  download_version heads/main "$workdir" || exit 1
+  available="$(<"$workdir/source/VERSION")"
+  if ! [[ "$available" =~ ^${VERSION_PATTERN}$ ]]; then
     echo "GitHub VERSION is invalid." >&2
     exit 1
   fi
@@ -213,16 +230,91 @@ do_update() (
     echo "Update cancelled."
     exit 0
   fi
-  bash "$workdir/upgrade.sh" "$APP_DIR" "$installed"
+  bash "$workdir/source/upgrade.sh" "$APP_DIR" "$installed"
+)
+
+published_versions() {
+  local response
+  response="$(github_download -H 'Accept: application/vnd.github+json' "$RELEASE_REFS_URL")" || return 1
+  "$APP_DIR/.venv/bin/python" -c '
+import json
+import re
+import sys
+
+try:
+    refs = json.load(sys.stdin)
+    if not isinstance(refs, list):
+        raise ValueError
+    names = [entry["ref"] for entry in refs]
+    pattern = re.compile("refs/tags/v(" + sys.argv[1] + ")")
+    versions = {match[1] for name in names if (match := pattern.fullmatch(name))}
+except (KeyError, TypeError, ValueError):
+    sys.exit("Invalid version list from GitHub.")
+for version in sorted(versions, key=lambda value: tuple(map(int, value.split("."))), reverse=True):
+    print(version)
+' "$VERSION_PATTERN" <<< "$response"
+}
+
+do_switch_version() (
+  local installed listing selected count index label choice answer workdir
+  local -a versions
+  installed="$(installed_version)" || exit 1
+  echo "Checking $GITHUB_REPO for published versions..."
+  if ! listing="$(published_versions)"; then
+    echo "Could not load versions from GitHub. Check network access or try again later." >&2
+    exit 1
+  fi
+  if [ -z "$listing" ]; then
+    echo "No published versions found."
+    exit 0
+  fi
+  mapfile -t versions <<< "$listing"
+  count=${#versions[@]}
+  printf '\nInstalled version: v%s\n\n' "$installed"
+  for index in "${!versions[@]}"; do
+    label=""
+    if [ "$index" -eq 0 ]; then label=" (Latest release)"; fi
+    if [ "${versions[index]}" = "$installed" ]; then label+=" (Installed)"; fi
+    printf ' %d) v%s%s\n' "$((index + 1))" "${versions[index]}" "$label"
+  done
+  echo " 0) Back"
+  read -r -p "Select a version: " choice </dev/tty || exit 0
+  [ "$choice" != 0 ] || exit 0
+  if ! [[ "$choice" =~ ^[1-9][0-9]*$ ]] || [ "${#choice}" -gt "${#count}" ] || (( choice > count )); then
+    echo "Invalid version selection." >&2
+    exit 1
+  fi
+  selected="${versions[choice - 1]}"
+  if [ "$selected" = "$installed" ]; then
+    echo "Version v$installed is already installed."
+    exit 0
+  fi
+  printf 'Switch bot from v%s to v%s.\n' "$installed" "$selected"
+  echo "Settings and data are kept. Tests and a backup run before the bot is restarted."
+  echo "Set /mode dry in Telegram before continuing."
+  read -r -p "Install v$selected? [y/N] " answer </dev/tty || exit 0
+  if ! [[ "$answer" =~ ^[yY]$ ]]; then
+    echo "Version switch cancelled."
+    exit 0
+  fi
+  workdir="$(mktemp -d /tmp/pgipguard-switch.XXXXXXXX)" || exit 1
+  trap 'rm -rf -- "$workdir"' EXIT
+  download_version "tags/v$selected" "$workdir" || exit 1
+  if [ "$(<"$workdir/source/VERSION")" != "$selected" ]; then
+    echo "The archive VERSION does not match v$selected." >&2
+    exit 1
+  fi
+  bash "$APP_DIR/upgrade.sh" "$APP_DIR" "$installed" "$workdir/source"
 )
 
 if [ "$#" -ne 0 ]; then
-  if [ "$#" -eq 1 ] && [ "$1" = --update ]; then
-    require_root || exit 1
-    do_update
-    exit
+  if [ "$#" -eq 1 ]; then
+    case "$1" in
+      --update) require_root && do_update; exit;;
+      --switch-version) require_root && do_switch_version; exit;;
+    esac
   fi
-  echo "Usage: PGIPGuard [--update]" >&2
+  echo "Usage: PGIPGuard [--update | --switch-version]" >&2
   exit 1
 fi
 
@@ -245,6 +337,7 @@ while true; do
   echo " 10) Show version"
   echo " 11) Uninstall completely"
   echo " 12) Update bot from GitHub (main)"
+  echo " 13) Switch bot version (published tags)"
   echo "  0) Exit"
   echo "+==================================================+"
   echo "  Panel URL and API key are changed ONLY inside the bot: /setpanel https://panel.example.com pg_key_xxx"
@@ -266,6 +359,13 @@ while true; do
         do_update || echo "Update failed. See the output above." >&2
       else
         sudo -- "$CLI_PATH" --update || echo "Update failed or could not obtain sudo access." >&2
+      fi
+      ;;
+    13)
+      if [ "$EUID" -eq 0 ]; then
+        do_switch_version || echo "Version switch failed. See the output above." >&2
+      else
+        sudo -- "$CLI_PATH" --switch-version || echo "Version switch failed or could not obtain sudo access." >&2
       fi
       ;;
     0|q|Q) exit 0;;
