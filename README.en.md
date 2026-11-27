@@ -1,4 +1,4 @@
-# PasarGuard IP Guard — v3.5.3
+# PasarGuard IP Guard — v3.5.4
 
 [راهنمای فارسی](README.fa.md) · [MIT License](LICENSE)
 
@@ -12,10 +12,10 @@ You can set a global limit, override it for individual users, or exempt users fr
 
 1. Use an Ubuntu or Debian server with `systemd` and `sudo` access. Installation from GitHub requires `curl` and `tar`.
 2. Get a Telegram bot token from `@BotFather` and have the admin's numeric Telegram user ID ready. Separate multiple admin IDs with commas.
-3. Run this command on the server. The installer downloads the `v3.5.3` release from GitHub.
+3. Run this command on the server. The installer downloads the `v3.5.4` release from GitHub.
 
    ```bash
-   installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/v3.5.3/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
+   installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/v3.5.4/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
    ```
 
    If you already downloaded the project files, run `sudo bash install.sh` from the project directory.
