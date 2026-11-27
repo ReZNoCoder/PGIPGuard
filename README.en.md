@@ -1,4 +1,4 @@
-# PGIPGuard — v3.13.0
+# PGIPGuard — v3.13.1
 
 [راهنمای فارسی](README.fa.md) · [MIT license](LICENSE) · [Changelog (Persian)](CHANGELOG.fa.md)
 

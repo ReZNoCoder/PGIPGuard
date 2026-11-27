@@ -1,6 +1,6 @@
 <div lang="fa" dir="rtl">
 
-# راهنمای PGIPGuard — نسخهٔ 3.13.0
+# راهنمای PGIPGuard — نسخهٔ 3.13.1
 
 <span dir="ltr">[English](README.en.md)</span> · [مجوز MIT](LICENSE) · [تغییرات نسخه‌ها](CHANGELOG.fa.md)
 

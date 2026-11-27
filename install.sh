@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 # Keep this release tag in sync with VERSION.
-RELEASE_TAG="v3.13.0"
+RELEASE_TAG="v3.13.1"
 GITHUB_REPO="ReZNoCoder/PGIPGuard"
 APP_DIR="/root/pasarguard-ip-guard"
 UNIT_NAME="pasarguard-ip-guard.service"
