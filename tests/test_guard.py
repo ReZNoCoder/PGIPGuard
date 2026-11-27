@@ -26,6 +26,30 @@ class ParseTests(unittest.TestCase):
             parse_ips({'nodes': {'1': {'ips': {'192.0.2.1': True}}}})
 
 
+class PanelClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plain_http_is_only_allowed_on_loopback(self):
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={}))
+        for url in ('http://localhost:8080', 'http://127.0.0.1:8080', 'http://[::1]:8080'):
+            with self.subTest(url=url):
+                panel = PasarGuard(url, 'fake-key', transport=transport)
+                await panel.close()
+        for url in ('http://localhost.example.test', 'http://127.0.0.1.example.test',
+                    'http://localhost@elsewhere.test', 'https://user:secret@example.test',
+                    'https://example.test?key=secret', 'https://example.test:bad', 'https:///'):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                PasarGuard(url, 'fake-key', transport=transport)
+
+    async def test_network_errors_do_not_include_transport_details(self):
+        def fail(request):
+            raise httpx.ReadError('secret from the transport', request=request)
+
+        panel = PasarGuard('https://panel.example.test', 'fake-key', transport=httpx.MockTransport(fail))
+        self.addAsyncCleanup(panel.close)
+        with self.assertRaisesRegex(PanelError, r'failed: ReadError$') as caught:
+            await panel.get('/api/users')
+        self.assertNotIn('secret', str(caught.exception))
+
+
 class MonitorTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()

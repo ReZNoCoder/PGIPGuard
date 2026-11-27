@@ -1,48 +1,53 @@
-# PasarGuard IP Guard — v3.5.4
+# PGIPGuard — v3.8.0
 
-[راهنمای فارسی](README.fa.md) · [MIT License](LICENSE)
+[راهنمای فارسی](README.fa.md) · [MIT license](LICENSE) · [Changelog (Persian)](CHANGELOG.fa.md)
 
-## What the bot does
+PGIPGuard is a Telegram bot for PasarGuard administrators. It samples IPs reported by nodes, counts distinct IPs per user over a rolling window, and reports violations. It can optionally disable accounts after consecutive violations. Administrators can set per-user limits and exemptions.
 
-PGIPGuard is a Telegram bot for PasarGuard panel administrators. It scans the IP addresses reported by the panel's nodes and counts how many distinct IPs it observed for each user within a configurable time window. An IP reported by several nodes counts once.
+## Install
 
-You can set a global limit, override it for individual users, or exempt users from monitoring. In `dry` mode the bot reports violations. In `live` mode it disables the user's account in the panel after the configured number of consecutive violations and notifies the admins. One device may appear under several IPs when it changes networks, and short connections between scans may go undetected.
+Use a Linux server with `systemd`, `sudo`, Python 3.10 or newer, and access to Telegram and the panel. Online installation also requires `curl` and `tar`.
 
-## Install on the server
+This command installs the latest published version, `v3.5.4`:
 
-1. Use an Ubuntu or Debian server with `systemd` and `sudo` access. Installation from GitHub requires `curl` and `tar`.
-2. Get a Telegram bot token from `@BotFather` and have the admin's numeric Telegram user ID ready. Separate multiple admin IDs with commas.
-3. Run this command on the server. The installer downloads the `v3.5.4` release from GitHub.
+```bash
+installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/v3.5.4/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
+```
 
-   ```bash
-   installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/v3.5.4/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
-   ```
+If you already have the source, run `sudo bash install.sh` from its directory. Enter the `@BotFather` token and the administrator's numeric Telegram user ID when prompted. Separate multiple IDs with commas. The default install directory is `/root/pasarguard-ip-guard`; use `--dir` to change it.
 
-   If you already downloaded the project files, run `sudo bash install.sh` from the project directory.
+## Connect the panel and run a scan
 
-4. Enter the bot token and admin IDs when prompted. The installer sets up the dependencies, the `pasarguard-ip-guard` service, and the `PGIPGuard` management console. Run `PGIPGuard` on the server to check the service status. The Linux account configured at install time can use menu options 2, 3, and 4 to start, stop, or restart the bot without a password.
+- Enable IP reporting on each Xray node. Set `statsUserOnline` to `true` under `policy.levels.0` in the existing Core configuration, then restart the Core. [PasarGuard Core documentation](https://docs.pasarguard.org/en/panel/core/)
+- Use a PasarGuard API key with `users.read` and `nodes.stats`. Disabling or re-enabling accounts also requires `users.update`.
+- In a private Telegram chat with the bot, send these commands separately from an authorized admin account. Replace the HTTPS URL and API key in `/setpanel`. The bot stores the panel settings in SQLite.
 
-## Set up the bot in Telegram after installation
+```text
+/start
+/mode dry
+/setpanel https://panel.example.com YOUR_PANEL_API_KEY
+/check
+```
 
-1. Create a PasarGuard API key with `users.read` and `nodes.stats` access. Account disabling and re-enabling also require `users.update`. Enable user IP reporting on the Xray nodes by setting `statsUserOnline` to `true` under `policy.levels.0` in the existing Core configuration, then apply the configuration and restart the Core.
-2. Open a private chat with the bot using a Telegram account whose numeric ID you entered during installation. Send these commands separately, using your actual HTTPS panel URL and API key in `/setpanel`. The bot stores the panel configuration in SQLite and applies it immediately.
+Verify the report against an online test account. Keep `dry` mode for reports only. Send `/mode live` after validation if you want the bot to disable accounts automatically.
 
-   ```text
-   /start
-   /mode dry
-   /setpanel https://panel.example.com pg_key_xxx
-   ```
+## Usage and troubleshooting
 
-3. Send the following commands in order, one per message. This example sets a two-IP limit, scans every 60 seconds, looks back 120 seconds, and requires a violation in two consecutive scans. Send `/window` after `/interval` because `/interval` also resets the window.
+Management buttons update the current message. Send a command such as `/setpanel` without arguments to open its input prompt, or send `/cancel` to leave it. The bot cleans up admin input after it successfully sends a response.
 
-   ```text
-   /limit 2
-   /interval 60
-   /window 120
-   /consecutive 2
-   /check
-   /status
-   ```
+- `/status` shows the configuration and last scan, `/check` runs a scan, and `/help` lists settings commands.
+- The defaults are two IPs and two consecutive violations. `/interval 60` sets both the scan interval and observation window to 60 seconds. Send `/window 120` afterwards if you want a different window.
+- Use `/user USERNAME` to inspect one user's observations and `/resources` for process metrics. `/enable USERNAME` only re-enables accounts disabled by this bot.
+- On the server, run `PGIPGuard` to open the service console. Options 2–4 start, stop, or restart the bot without a password for the configured Linux operator. To check why the bot isn't responding, run `sudo journalctl -u pasarguard-ip-guard -n 50 --no-pager`.
 
-4. Check the report with an online test account. Use `/user TEST_USER` to see the IPs observed for that account. If `/status` shows that scheduled scans are paused, send `/resume`.
-5. Keep `dry` mode for reporting only. If you want the bot to disable accounts automatically, send `/mode live` after verifying the test reports.
+## Limitations
+
+Only authorized admins receive diagnostic reports. Automatic scans suppress matching error notifications for an hour. Each failure is still recorded in the service log with its stack frames and safe diagnostic details.
+
+One device can appear under several IPs when it changes networks. Connections that start and end between scans may be missed. Missing node data alone does not trigger a disable.
+
+## Upgrade and development
+
+Download and extract the target version into a separate directory, put the bot in `/mode dry`, and run `sudo bash upgrade.sh /root/pasarguard-ip-guard` from the extracted directory. Substitute your installation path as needed. The script tests the code and backs up managed files and the default data directory before copying files. Back up a custom database path separately. See the [upgrade guide (Persian)](UPGRADE.fa.md) for recovery details.
+
+Install `requirements.txt` and run `python -m unittest discover -s tests -q` from the project root.

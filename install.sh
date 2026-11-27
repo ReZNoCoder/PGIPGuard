@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 # Keep this release tag in sync with VERSION.
-RELEASE_TAG="v3.5.4"
+RELEASE_TAG="v3.8.0"
 GITHUB_REPO="ReZNoCoder/PGIPGuard"
 APP_DIR="/root/pasarguard-ip-guard"
 UNIT_NAME="pasarguard-ip-guard.service"
@@ -65,6 +65,12 @@ done
 APP_DIR="${APP_DIR%/}"
 [ -n "$APP_DIR" ] || die "install directory cannot be empty"
 [ "$(id -u)" -eq 0 ] || die "run with sudo: sudo bash install.sh ..."
+APP_DIR="$(realpath -m -- "$APP_DIR")"
+if [ "$MANAGEMENT_ONLY" -eq 0 ]; then
+  case "$APP_DIR" in
+    /|*[[:space:][:cntrl:]]*|*%*|*\\*|*\"*|*\'*) die "invalid install directory for systemd";;
+  esac
+fi
 [ -x "$SYSTEMCTL_PATH" ] && "$SYSTEMCTL_PATH" show-environment >/dev/null 2>&1 ||
   die "a running systemd system instance is required"
 
@@ -85,7 +91,7 @@ if [ -z "${BASH_SOURCE[0]:-}" ]; then
   tar -xzf "$download_dir/project.tar.gz" --strip-components=1 \
     --no-same-owner --no-same-permissions -C "$download_dir/source" ||
     die "could not extract the release archive"
-  for file in install.sh bot.py guard.py resusage.py requirements.txt pgipguard-cli.sh VERSION; do
+  for file in install.sh bot.py guard.py diagnostics.py resusage.py requirements.txt pgipguard-cli.sh VERSION; do
     [ -f "$download_dir/source/$file" ] || die "release archive is missing $file"
   done
   [ "v$(<"$download_dir/source/VERSION")" = "$RELEASE_TAG" ] ||
@@ -111,7 +117,7 @@ set_env() {
   local k="$1" v="$2" esc
   esc=$(printf '%s' "$v" | sed -e 's/[\\&|]/\\&/g')
   if grep -q "^${k}=" "$ENV_FILE" 2>/dev/null; then
-    sed -i "s|^${k}=.*|${k}=${esc}|" "$ENV_FILE"
+    printf 's|^%s=.*|%s=%s|\n' "$k" "$k" "$esc" | sed -i -f - "$ENV_FILE"
   else
     printf '%s=%s\n' "$k" "$v" >> "$ENV_FILE"
   fi
@@ -157,6 +163,12 @@ if [ "$MANAGEMENT_ONLY" -eq 1 ]; then
   exit 0
 fi
 
+owner_source="$SRC_DIR/bot.py"
+if [ -f "$APP_DIR/bot.py" ]; then
+  owner_source="$APP_DIR/bot.py"
+fi
+app_owner="$(stat -c %u:%g -- "$owner_source")"
+
 # ---------- 1) system prerequisites ----------
 if ! command -v python3 >/dev/null 2>&1; then
   command -v apt-get >/dev/null 2>&1 || die "python3 is missing and apt-get was not found; install it manually"
@@ -165,23 +177,34 @@ if ! command -v python3 >/dev/null 2>&1; then
   apt-get install -y python3 ca-certificates
 fi
 info "creating install directory: $APP_DIR"
-mkdir -p "$APP_DIR"
+if [ ! -d "$APP_DIR" ]; then
+  mkdir -p -- "$APP_DIR"
+  chown -- "$app_owner" "$APP_DIR"
+fi
 
 # ---------- 2) copy bot files (when run from another directory) ----------
 if [ "$SRC_DIR" != "$APP_DIR" ]; then
   info "copying bot files to $APP_DIR"
-  for f in bot.py guard.py resusage.py requirements.txt VERSION LICENSE README.md README.fa.md README.en.md CHANGELOG.fa.md \
+  for f in bot.py guard.py diagnostics.py resusage.py requirements.txt VERSION LICENSE README.md README.fa.md README.en.md CHANGELOG.fa.md \
            UPGRADE.fa.md .env.example install.sh install-service.sh upgrade.sh \
            pgipguard-cli.sh pasarguard-ip-guard.service.example; do
-    [ -e "$SRC_DIR/$f" ] && cp -f "$SRC_DIR/$f" "$APP_DIR/$f"
+    [ -f "$SRC_DIR/$f" ] || continue
+    cp --remove-destination -- "$SRC_DIR/$f" "$APP_DIR/$f"
+    chown -- "$app_owner" "$APP_DIR/$f"
   done
   mkdir -p "$APP_DIR/tests"
-  cp -f "$SRC_DIR"/tests/*.py "$APP_DIR/tests/" 2>/dev/null || true
-  chown -R "$(stat -c %u:%g "$SRC_DIR/bot.py")" "$APP_DIR" 2>/dev/null || true
+  for test_file in "$SRC_DIR"/tests/*.py; do
+    [ -f "$test_file" ] || continue
+    target="$APP_DIR/tests/$(basename "$test_file")"
+    cp --remove-destination -- "$test_file" "$target"
+    chown -- "$app_owner" "$target"
+  done
 fi
 
 # ---------- 3) virtualenv and dependencies ----------
 if [ ! -x "$APP_DIR/.venv/bin/python" ]; then
+  python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
+    die "Python 3.10 or newer is required"
   info "creating virtualenv ..."
   if ! python3 -m venv "$APP_DIR/.venv"; then
     info "installing python3-venv ..."
@@ -190,6 +213,8 @@ if [ ! -x "$APP_DIR/.venv/bin/python" ]; then
     python3 -m venv "$APP_DIR/.venv"
   fi
 fi
+"$APP_DIR/.venv/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
+  die "the virtual environment must use Python 3.10 or newer"
 info "installing dependencies (requirements.txt) ..."
 "$APP_DIR/.venv/bin/pip" install -q -r "$APP_DIR/requirements.txt"
 
@@ -206,6 +231,7 @@ GUARD_DB=./data/guard.sqlite3
 EOF
   fi
   chmod 600 "$ENV_FILE"
+  chown -- "$app_owner" "$ENV_FILE"
   info "created $ENV_FILE"
 fi
 
@@ -252,7 +278,7 @@ ADMINS_NOW="$(get_env TELEGRAM_ADMIN_IDS)"
 
 # ---------- 5) systemd service ----------
 APP_USER="$(stat -c %U "$APP_DIR/bot.py")"
-case "$APP_DIR" in *' '*|*'%') die "install path contains a space or '%' which is unsuitable for this simple unit";; esac
+[ "$APP_USER" != UNKNOWN ] || die "cannot resolve the service account for $APP_DIR/bot.py"
 info "writing systemd unit: $UNIT_NAME"
 cat > "$UNIT_FILE" <<EOF
 [Unit]

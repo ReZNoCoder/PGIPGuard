@@ -15,6 +15,7 @@ from typing import Awaitable, Callable
 from urllib.parse import quote
 
 import httpx
+from diagnostics import Failure, PanelConfigError, PanelError, PanelHTTPError, PanelResponseError, record_failure
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +64,6 @@ class Store:
             # First upgrade from the old snapshot-only version changes the
             # enforcement meaning. Force a one-time dry-run reset for safety.
             existing = db.execute("SELECT COUNT(*) FROM settings").fetchone()[0]
-            had_window = db.execute("SELECT 1 FROM settings WHERE key='window'").fetchone()
             for k, v in DEFAULTS.items():
                 db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (k, v))
             # Both legacy and rolling-window installations should start this
@@ -261,23 +261,22 @@ PANEL_NOT_CONFIGURED = ('تنظیمات پنل وارد نشده است. با /s
                         'آدرس و کلید API را در چت بات وارد کنید.')
 
 
-class PanelError(RuntimeError):
-    pass
-
-
-class PanelHTTPError(PanelError):
-    def __init__(self, method: str, path: str, status: int):
-        super().__init__(f"PasarGuard {method} {path} HTTP {status}")
-        self.status = status
-
-
 class PasarGuard:
     def __init__(self, base_url: str, api_key: str, *, transport=None):
-        url = base_url.rstrip("/")
-        if not (url.startswith("https://") or url.startswith("http://localhost") or url.startswith("http://127.0.0.1")):
-            raise ValueError("Panel must use HTTPS (except localhost testing)")
-        if not api_key:
-            raise ValueError("PG_API_KEY missing")
+        if any(c.isspace() or ord(c) < 32 or c == '\\' for c in base_url):
+            raise PanelConfigError("url")
+        try:
+            url = httpx.URL(base_url.rstrip("/"))
+        except (httpx.InvalidURL, ValueError):
+            raise PanelConfigError("url") from None
+        local_http = url.scheme == "http" and url.host in ("localhost", "127.0.0.1", "::1")
+        if (not url.host or url.userinfo or url.query or url.fragment
+                or (url.port is not None and not 1 <= url.port <= 65535)):
+            raise PanelConfigError("url")
+        if url.scheme != "https" and not local_http:
+            raise PanelConfigError("https")
+        if not api_key or not api_key.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in api_key):
+            raise PanelConfigError("key")
         self.client = httpx.AsyncClient(
             base_url=url, timeout=httpx.Timeout(15, connect=5), follow_redirects=False,
             headers={"X-Api-Key": api_key, "Accept": "application/json"},
@@ -291,30 +290,25 @@ class PasarGuard:
         return await self._request("GET", path, params=params, retries=retries)
 
     async def _request(self, method: str, path: str, *, params=None, json_data=None, retries: int = 2):
-        last_exc: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 response = await self.client.request(method, path, params=params, json=json_data)
                 response.raise_for_status()
                 data = response.json()
                 if not isinstance(data, dict):
-                    raise PanelError(f"Non-object JSON from {path}")
+                    raise PanelResponseError("non_object")
                 return data
             except httpx.HTTPStatusError as exc:
-                last_exc = exc
                 status = exc.response.status_code
-                if 500 <= status < 600 and attempt < retries:
-                    await asyncio.sleep(0.5 * (attempt + 1))
-                    continue
-                raise PanelHTTPError(method, path, status) from exc
-            except (httpx.HTTPError, ValueError) as exc:
-                last_exc = exc
-                if attempt < retries:
-                    await asyncio.sleep(0.5 * (attempt + 1))
-                    continue
-                raise PanelError(f"PasarGuard {method} {path} failed: {type(exc).__name__}: {str(exc)[:160]}") from exc
-        assert last_exc is not None
-        raise last_exc
+                if not 500 <= status < 600 or attempt == retries:
+                    raise PanelHTTPError(method, path, status, exc.response) from exc
+            except ValueError as exc:
+                if attempt == retries:
+                    raise PanelResponseError("invalid_json") from exc
+            except httpx.HTTPError as exc:
+                if attempt == retries:
+                    raise PanelError(f"PasarGuard {method} {path} failed: {type(exc).__name__}") from exc
+            await asyncio.sleep(0.5 * (attempt + 1))
 
     async def users(self) -> list[dict]:
         all_users: list[dict] = []
@@ -322,23 +316,27 @@ class PasarGuard:
         while True:
             data = await self.get("/api/users", params={"offset": offset, "limit": page_size, "status": "active", "load_sub": "false"})
             page, total = data.get("users"), data.get("total")
-            if not isinstance(page, list) or type(total) is not int or total < 0:
-                raise PanelError("Unexpected /api/users response")
+            if (not isinstance(page, list) or any(not isinstance(user, dict) for user in page)
+                    or type(total) is not int or total < 0):
+                raise PanelResponseError("invalid_user_list")
             if len(page) > page_size:
-                raise PanelError("Unexpected pagination size")
+                raise PanelResponseError("invalid_pagination")
             all_users.extend(page)
             offset += len(page)
             if offset >= total:
                 break
             if not page or len(all_users) > 100000:
-                raise PanelError("Incomplete user pagination: refusing actions")
+                raise PanelResponseError("incomplete_pagination")
         if len({u.get("id") for u in all_users}) != len(all_users):
-            raise PanelError("Duplicate user ID during pagination")
+            raise PanelResponseError("duplicate_users")
         return all_users
 
     async def online_ips(self, uid: int) -> tuple[set[str], int]:
         data = await self.get(f"/api/node/online_stats/{uid}/ip")
-        return parse_ips(data)
+        try:
+            return parse_ips(data)
+        except ValueError as exc:
+            raise PanelResponseError("invalid_node_stats") from exc
 
     async def user(self, username: str, *, uid: int | None = None) -> dict:
         """Prefer ID routes on v5; only fall back to username on older panels."""
@@ -363,12 +361,12 @@ class PasarGuard:
             if uid is not None:
                 current = await self.get(f"/api/user/{quote(username, safe='')}")
                 if current.get('id') != uid:
-                    raise PanelError('User identity mismatch: refusing username-based write')
+                    raise PanelResponseError('identity_mismatch')
             data = await self._request("PUT", f"/api/user/{quote(username, safe='')}/disabled", json_data={"disabled": disabled})
         if uid is not None and data.get('id') != uid:
-            raise PanelError('Panel returned wrong user ID for status update')
+            raise PanelResponseError('identity_mismatch')
         if data.get("status") != ("disabled" if disabled else "active"):
-            raise PanelError("Panel did not confirm requested user status")
+            raise PanelResponseError("unconfirmed_status")
 
     async def disable(self, username: str, *, uid: int | None = None):
         await self._toggle(username, uid=uid, disabled=True)
@@ -384,15 +382,11 @@ class ScanSummary:
     violations: int = 0
     disabled: int = 0
     unknown: int = 0
-    errors: list[str] = field(default_factory=list)
+    errors: list[Failure] = field(default_factory=list)
     time: str = field(default_factory=now_utc)
     busy: bool = False
-
-    def text(self) -> str:
-        return (f"بررسی: {self.time}\nکاربران فعال: {self.users}\nبررسی‌شده: {self.sampled}"
-                f" | بدون داده: {self.unknown}\nبیش از حد IP: {self.violations}"
-                f" | قطع‌شده: {self.disabled}\nخطاها: {len(self.errors)}"
-                + ("\nنمونه خطا: " + self.errors[0][:180] if self.errors else ""))
+    skipped: bool = False
+    listed: bool = False
 
 
 Notifier = Callable[[str], Awaitable[None]]
@@ -404,124 +398,120 @@ class Monitor:
         self.lock = asyncio.Lock()
         self.clock = clock
         self.last = ScanSummary()
-        self._last_error_signature = ""
-        self._last_error_at = 0.0
 
-    async def check(self) -> ScanSummary:
+    async def check(self, *, on_start: Callable[[], Awaitable[None]] | None = None) -> ScanSummary:
         if self.lock.locked():
-            return ScanSummary(busy=True, errors=["یک بررسی دیگر در حال اجراست"])
+            return ScanSummary(busy=True)
         async with self.lock:
-            summary = ScanSummary()
             if self.panel is None:
-                summary.errors.append(PANEL_NOT_CONFIGURED)
-                self.last = summary
-                await self._notify_error(summary)
-                return summary
-            window = self.store.number("window")
-            self.store.prune_observations(self.clock() - window)
+                return ScanSummary(skipped=True)
+            if on_start is not None:
+                await on_start()
+            summary = ScanSummary()
             try:
-                users = await self.panel.users()
+                await self._check(summary)
             except Exception as exc:
-                summary.errors.append(str(exc))
-                self.last = summary
-                await self._notify_error(summary)
-                return summary
-            exempt, limits = self.store.exemptions(), self.store.limits()
-            users = [u for u in users if u.get("status") == "active" and u.get("username") not in exempt]
-            summary.users = len(users)
-            BATCH_SIZE = 4
-            BATCH_DELAY = 1.0
-
-            async def sample(u):
-                try:
-                    uid = u["id"]
-                    if type(uid) is not int or not isinstance(u["username"], str):
-                        raise ValueError("Invalid user identity")
-                    snapshot = await self.panel.online_ips(uid)
-                    return (u, snapshot, None, self.clock())
-                except Exception as exc:
-                    return (u, None, str(exc)[:180], None)
-
-            results = []
-            for i in range(0, len(users), BATCH_SIZE):
-                batch = users[i:i + BATCH_SIZE]
-                batch_results = await asyncio.gather(*(sample(u) for u in batch))
-                results.extend(batch_results)
-                if i + BATCH_SIZE < len(users):
-                    await asyncio.sleep(BATCH_DELAY)
-            for user, stats, error, sampled_at in results:
-                if error:
-                    summary.errors.append(f"{user.get('username', '?')}: {error}")
-                    if type(user.get("id")) is int:
-                        self.store.clear_strike(user["id"])
-                    continue
-                ips, reports = stats
-                if reports == 0:
-                    summary.unknown += 1
-                    self.store.clear_strike(user["id"])
-                    continue
-                summary.sampled += 1
-                uid, name = user["id"], user["username"]
-                # An admin may manually re-enable a formerly bot-blocked user.
-                # Clear that stale record so the user can be monitored again.
-                if self.store.was_blocked(uid):
-                    self.store.unblock(uid)
-                # The API provides only an observed online snapshot. Persist
-                # samples and count IPs seen inside the rolling window.
-                window_ips = self.store.observe(uid, ips, window, timestamp=sampled_at)
-                limit = limits.get(name, self.store.number("limit"))
-                # Do not act solely on stale history if this scan saw no live IP.
-                if not ips or len(window_ips) <= limit:
-                    self.store.clear_strike(uid)
-                    continue
-                summary.violations += 1
-                hits, reported = self.store.strike(uid)
-                hits = min(self.store.number("consecutive"), hits + 1)
-                threshold = self.store.number("consecutive")
-                if hits >= threshold:
-                    if self.store.number("dry_run"):
-                        if not reported:
-                            self.store.set_strike(uid, name, hits, True)
-                            await self._safe_notify(f"🧪 گزارش آزمایشی | {name}\nIPهای یکتا در {window} ثانیه: {len(window_ips)} / مجاز: {limit}\nنودهای گزارش‌دهنده: {reports}\nIPها: {', '.join(sorted(window_ips)[:12])}\nکاربر قطع نشد.")
-                        else:
-                            self.store.set_strike(uid, name, hits, True)
-                    elif not self.store.was_blocked(uid):
-                        # Protect against an admin changing account status during the scan.
-                        try:
-                            latest = await self.panel.user(name, uid=uid)
-                            if latest.get("id") != uid or latest.get("status") != "active":
-                                self.store.clear_strike(uid)
-                                continue
-                            await self.panel.disable(name, uid=uid)
-                            self.store.block(uid, name, window_ips, limit)
-                            summary.disabled += 1
-                            await self._safe_notify(f"⛔️ کاربر غیرفعال شد: {name}\nIPهای یکتا در {window} ثانیه: {len(window_ips)} / مجاز: {limit}\nنودهای گزارش‌دهنده: {reports}\nIPها: {', '.join(sorted(window_ips)[:12])}\nبرای فعال‌سازی: /enable {name}")
-                        except Exception as exc:
-                            summary.errors.append(f"disable {name}: {str(exc)[:160]}")
-                            self.store.set_strike(uid, name, hits, reported)
-                    else:
-                        self.store.clear_strike(uid)
-                else:
-                    self.store.set_strike(uid, name, hits, reported)
+                stage = 'خواندن یا ثبت داده‌های اسکن' if isinstance(exc, sqlite3.Error) else 'پردازش نتایج اسکن'
+                summary.errors.append(record_failure(log, exc, stage))
             self.last = summary
-            if summary.errors:
-                await self._notify_error(summary)
             return summary
+
+    async def _check(self, summary: ScanSummary):
+        assert self.panel
+        window = self.store.number("window")
+        self.store.prune_observations(self.clock() - window)
+        try:
+            users = await self.panel.users()
+        except Exception as exc:
+            summary.errors.append(record_failure(log, exc, 'دریافت فهرست کاربران از پنل'))
+            return
+        exempt, limits = self.store.exemptions(), self.store.limits()
+        users = [u for u in users if u.get("status") == "active" and u.get("username") not in exempt]
+        summary.users = len(users)
+        summary.listed = True
+        BATCH_SIZE = 4
+        BATCH_DELAY = 1.0
+
+        async def sample(u):
+            try:
+                uid = u["id"]
+                if type(uid) is not int or not isinstance(u["username"], str):
+                    raise PanelResponseError("invalid_user_list")
+                snapshot = await self.panel.online_ips(uid)
+                return (u, snapshot, None, self.clock())
+            except Exception as exc:
+                return (u, None, record_failure(log, exc, 'دریافت آدرس‌های IP از نودها'), None)
+
+        results = []
+        for i in range(0, len(users), BATCH_SIZE):
+            batch = users[i:i + BATCH_SIZE]
+            batch_results = await asyncio.gather(*(sample(u) for u in batch))
+            results.extend(batch_results)
+            if i + BATCH_SIZE < len(users):
+                await asyncio.sleep(BATCH_DELAY)
+        for user, stats, error, sampled_at in results:
+            if error:
+                summary.errors.append(error)
+                if type(user.get("id")) is int:
+                    self.store.clear_strike(user["id"])
+                continue
+            ips, reports = stats
+            if reports == 0:
+                summary.unknown += 1
+                self.store.clear_strike(user["id"])
+                continue
+            summary.sampled += 1
+            uid, name = user["id"], user["username"]
+            # An admin may manually re-enable a formerly bot-blocked user.
+            # Clear that stale record so the user can be monitored again.
+            if self.store.was_blocked(uid):
+                self.store.unblock(uid)
+            # The API provides only an observed online snapshot. Persist
+            # samples and count IPs seen inside the rolling window.
+            window_ips = self.store.observe(uid, ips, window, timestamp=sampled_at)
+            limit = limits.get(name, self.store.number("limit"))
+            # Do not act solely on stale history if this scan saw no live IP.
+            if not ips or len(window_ips) <= limit:
+                self.store.clear_strike(uid)
+                continue
+            summary.violations += 1
+            hits, reported = self.store.strike(uid)
+            hits = min(self.store.number("consecutive"), hits + 1)
+            threshold = self.store.number("consecutive")
+            if hits >= threshold:
+                if self.store.number("dry_run"):
+                    if not reported:
+                        self.store.set_strike(uid, name, hits, True)
+                        await self._safe_notify(f"🧪 گزارش آزمایشی | {name}\nIPهای یکتا در {window} ثانیه: {len(window_ips)} / مجاز: {limit}\nنودهای گزارش‌دهنده: {reports}\nIPها: {', '.join(sorted(window_ips)[:12])}\nکاربر قطع نشد.")
+                    else:
+                        self.store.set_strike(uid, name, hits, True)
+                elif not self.store.was_blocked(uid):
+                    # Protect against an admin changing account status during the scan.
+                    stage = 'دریافت وضعیت کاربر پیش از غیرفعال‌سازی'
+                    try:
+                        latest = await self.panel.user(name, uid=uid)
+                        if latest.get("id") != uid or latest.get("status") != "active":
+                            self.store.clear_strike(uid)
+                            continue
+                        stage = 'غیرفعال‌سازی حساب در پنل'
+                        await self.panel.disable(name, uid=uid)
+                        stage = 'ثبت غیرفعال‌سازی در دیتابیس'
+                        self.store.block(uid, name, window_ips, limit)
+                        summary.disabled += 1
+                        await self._safe_notify(f"⛔️ کاربر غیرفعال شد: {name}\nIPهای یکتا در {window} ثانیه: {len(window_ips)} / مجاز: {limit}\nنودهای گزارش‌دهنده: {reports}\nIPها: {', '.join(sorted(window_ips)[:12])}\nبرای فعال‌سازی: /enable {name}")
+                    except Exception as exc:
+                        summary.errors.append(record_failure(log, exc, stage))
+                        self.store.set_strike(uid, name, hits, reported)
+                else:
+                    self.store.clear_strike(uid)
+            else:
+                self.store.set_strike(uid, name, hits, reported)
 
     async def _safe_notify(self, message: str):
         try:
             await self.notify(message)
-        except Exception:
-            log.exception("Could not deliver Telegram notification")
-
-    async def _notify_error(self, summary: ScanSummary):
-        # Avoid flooding Telegram every scan during a long-lived API outage.
-        signature = summary.errors[0][:160]
-        current = time.monotonic()
-        if signature != self._last_error_signature or current - self._last_error_at >= 3600:
-            self._last_error_signature = signature
-            self._last_error_at = current
-            await self._safe_notify(f"⚠️ خطا در بررسی IP ({len(summary.errors)} مورد)\n{summary.errors[0][:220]}\n/details برای وضعیت؛ /check برای تلاش دوباره")
+        except Exception as exc:
+            record_failure(log, exc, 'ارسال اعلان پایش به تلگرام')
 
     async def enable_blocked(self, username: str) -> str:
         if self.panel is None:
@@ -532,7 +522,7 @@ class Monitor:
         async with self.lock:
             user = await self.panel.user(username, uid=item["user_id"])
             if user.get("id") != item["user_id"]:
-                return "شناسه کاربر تغییر کرده؛ فعال‌سازی لغو شد."
+                raise PanelResponseError("identity_mismatch")
             if user.get("status") != "disabled":
                 self.store.unblock(item["user_id"])
                 return "کاربر قبلاً از حالت disabled خارج شده بود؛ رکورد محلی پاک شد."

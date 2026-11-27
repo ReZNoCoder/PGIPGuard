@@ -38,7 +38,7 @@ set_env() {
   local k="$1" v="$2" esc
   esc=$(printf '%s' "$v" | sed -e 's/[\\&|]/\\&/g')
   if grep -q "^${k}=" "$ENV_FILE" 2>/dev/null; then
-    sed -i "s|^${k}=.*|${k}=${esc}|" "$ENV_FILE"
+    printf 's|^%s=.*|%s=%s|\n' "$k" "$k" "$esc" | sed -i -f - "$ENV_FILE"
   else
     printf '%s=%s\n' "$k" "$v" >> "$ENV_FILE"
   fi

@@ -1,6 +1,12 @@
 .env
+.env.*
+!.env.example
 .venv/
 data/
 __pycache__/
 *.pyc
+.pytest_cache/
+.coverage*
+/backups/
+/graphify-out/
 /private-sponsor/

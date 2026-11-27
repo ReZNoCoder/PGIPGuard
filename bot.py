@@ -5,20 +5,27 @@ import asyncio
 import logging
 import os
 import re
+import sqlite3
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from functools import partial
 from html import escape
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import httpx
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
+from telegram import InaccessibleMessage, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.error import BadRequest, InvalidToken, TelegramError
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-from guard import PANEL_NOT_CONFIGURED, Monitor, PasarGuard, Store
-from resusage import ResourceTracker
+from diagnostics import Failure, LibraryLogFilter, PanelResponseError, record_failure
+from guard import PANEL_NOT_CONFIGURED, Monitor, PasarGuard, ScanSummary, Store
+from resusage import ResourceTracker, Sample
 
 load_dotenv(dotenv_path=Path(__file__).with_name('.env'))
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
@@ -40,6 +47,12 @@ SPONSOR_CACHE_SECONDS = 60
 _sponsor_cache: tuple[str, str] = ('', '')
 _sponsor_expires = 0.0
 _sponsor_lock = asyncio.Lock()
+
+_last_dashboard_scan: ScanSummary | None = None
+_recent_scan_alerts: dict[tuple, float] = {}
+SCAN_ALERT_INTERVAL = 3600
+SCAN_BUSY = ('<b>⏳ بررسی در حال انجام است</b>\n\n'
+             'در حال حاضر بررسی دیگری در حال اجراست. لطفاً تا پایان آن منتظر بمانید.')
 
 
 def resolve_panel_config() -> tuple[str, str]:
@@ -65,8 +78,8 @@ def build_panel() -> PasarGuard | None:
         return None
     try:
         return PasarGuard(url, api_key)
-    except Exception as exc:
-        log.error('Panel configuration rejected: %s', exc)
+    except ValueError as exc:
+        record_failure(log, exc, 'خواندن تنظیمات پنل هنگام راه‌اندازی')
         return None
 
 
@@ -101,7 +114,7 @@ async def sponsor_settings() -> tuple[str, str]:
                 data = response.json()
                 if isinstance(data, dict) and isinstance(data.get('text'), str):
                     _sponsor_cache = (data['text'].strip()[:500], sponsor_link(data.get('url')))
-            except (httpx.HTTPError, ValueError, TimeoutError):
+            except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
                 log.debug('Sponsor settings are unavailable')
             _sponsor_expires = time.monotonic() + SPONSOR_CACHE_SECONDS
         return _sponsor_cache
@@ -126,36 +139,322 @@ async def reply(update: Update, text: str, buttons=None):
     await update.effective_message.reply_text(text[:3900], reply_markup=buttons)
 
 
+@dataclass
+class DashboardSession:
+    message: Message | InaccessibleMessage | None = None
+    revision: int = 0
+    scan_revision: int | None = None
+    pending: str | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
+class Interaction:
+    update: Update
+    session: DashboardSession
+    revision: int
+    editing: bool
+
+
+_dashboards: dict[tuple[int, int], DashboardSession] = {}
+_interaction: ContextVar[Interaction | None] = ContextVar('dashboard_interaction', default=None)
+
+
+def dashboard_session(update: Update) -> DashboardSession:
+    key = (update.effective_user.id, update.effective_chat.id)
+    if key not in _dashboards:
+        _dashboards[key] = DashboardSession()
+    return _dashboards[key]
+
+
+def begin_interaction(update: Update, session: DashboardSession) -> Interaction:
+    session.revision += 1
+    query = getattr(update, 'callback_query', None)
+    if query and session.message is None:
+        session.message = update.effective_message
+    return Interaction(update, session, session.revision, editing=bool(query))
+
+
+def current_interaction(update: Update) -> Interaction:
+    view = _interaction.get()
+    if view is not None and view.update is update:
+        return view
+    return begin_interaction(update, dashboard_session(update))
+
+
+async def delete_old_message(message, chat_id: int, replacement_id: int):
+    message_id = getattr(message, 'message_id', None)
+    if (type(message_id) is not int or message_id == replacement_id
+            or getattr(message, 'chat_id', None) != chat_id or isinstance(message, InaccessibleMessage)):
+        return
+    try:
+        await message.delete()
+    except BadRequest as exc:
+        if 'not found' not in str(exc).lower():
+            record_failure(log, exc, 'پاک‌سازی پیام قبلی تلگرام')
+    except Exception as exc:
+        record_failure(log, exc, 'پاک‌سازی پیام قبلی تلگرام')
+
+
+async def respond(update: Update, text: str, *, pending: str | None = None, **kwargs) -> bool:
+    if not authorized(update) or not update.effective_message:
+        return False
+    view = current_interaction(update)
+    session = view.session
+    async with session.lock:
+        if view.revision != session.revision:
+            return False
+        source = update.effective_message
+        previous = session.message
+        query = getattr(update, 'callback_query', None)
+        chat_id = update.effective_chat.id
+        if kwargs.get('reply_markup') is None:
+            kwargs['reply_markup'] = menu()
+        if kwargs.get('parse_mode') is None:
+            text = text[:3900]
+        if view.editing and previous is not None and not isinstance(previous, InaccessibleMessage):
+            try:
+                if query and previous.message_id == source.message_id:
+                    await query.edit_message_text(text, **kwargs)
+                else:
+                    await previous.edit_text(text, **kwargs)
+            except BadRequest as exc:
+                reason = str(exc).lower()
+                if 'message is not modified' in reason:
+                    session.pending = pending
+                    return False
+                if not any(part in reason for part in (
+                        "message can't be edited", 'message can not be edited', 'message cannot be edited',
+                        'message to edit not found', 'message is not accessible', 'message_id_invalid')):
+                    raise
+            except TelegramError as exc:
+                record_failure(log, exc, 'ویرایش پیام مدیریت تلگرام')
+                return False
+            else:
+                session.pending = pending
+                return True
+        if view.revision != session.revision:
+            return False
+        try:
+            if isinstance(source, InaccessibleMessage):
+                sent = await update.effective_chat.send_message(text, **kwargs)
+            else:
+                sent = await source.reply_text(text, **kwargs)
+        except BadRequest:
+            raise
+        except TelegramError as exc:
+            record_failure(log, exc, 'ارسال پیام مدیریت تلگرام')
+            return False
+        sent_id = getattr(sent, 'message_id', None)
+        if type(sent_id) is not int or getattr(sent, 'chat_id', None) != chat_id:
+            log.warning('Telegram did not confirm delivery of the replacement management message')
+            return False
+        session.message, session.pending = sent, pending
+        await delete_old_message(previous, chat_id, sent_id)
+        if not query and not view.editing:
+            await delete_old_message(source, chat_id, sent_id)
+        view.editing = True
+        return True
+
+
+SPONSOR_REPORT_COOLDOWN = 30 * 60
+_sponsor_report_until: dict[tuple[int, int], float] = {}
+_sponsor_reports_pending: set[tuple[int, int]] = set()
+
+
+async def send_sponsored(update: Update, text: str, *, buttons=None, html: str | None = None,
+                         send=None, limited: bool = False):
+    if not update.effective_message:
+        return
+    if send is None:
+        async def send(payload, **kwargs):
+            return await respond(update, payload, **kwargs)
+
+    async def plain():
+        if html is None:
+            await send(text[:3900], reply_markup=buttons)
+        else:
+            await send(html, reply_markup=buttons, parse_mode=ParseMode.HTML)
+
+    marker = '➖➖➖ SPONSOR ➖➖➖'
+    if any(marker in body.replace('<b>SPONSOR</b>', 'SPONSOR') for body in (text, html or '')):
+        await plain()
+        return
+
+    async def attempt():
+        rendered = text
+        options = {}
+
+        async def capture(payload, **kwargs):
+            nonlocal rendered, options
+            rendered, options = payload, kwargs
+
+        try:
+            # A non-None marker opts into the existing renderer without adding a keyboard to scans.
+            target = SimpleNamespace(effective_message=SimpleNamespace(reply_text=capture))
+            await reply(target, text, buttons if buttons is not None else True)
+        except Exception as exc:
+            log.debug('Sponsor could not be rendered: %s', type(exc).__name__)
+            await plain()
+            return False
+        if options.get('parse_mode') != ParseMode.HTML:
+            await plain()
+            return False
+        if html is not None:
+            escaped = escape(text)
+            if rendered.startswith(escaped):
+                rendered = html + rendered[len(escaped):]
+        options['reply_markup'] = buttons
+        try:
+            delivered = await send(rendered, **options)
+        except BadRequest:
+            # Telegram rejected the message, so retrying without the sponsor cannot duplicate it.
+            await plain()
+            return False
+        return delivered is not False
+
+    if not limited:
+        await attempt()
+        return
+
+    key = (update.effective_user.id, update.effective_chat.id)
+    # Claim the slot before the first await; other requests for this pair send without a sponsor.
+    if key in _sponsor_reports_pending or time.monotonic() < _sponsor_report_until.get(key, 0):
+        await plain()
+        return
+    _sponsor_reports_pending.add(key)
+    try:
+        if await attempt():
+            _sponsor_report_until[key] = time.monotonic() + SPONSOR_REPORT_COOLDOWN
+    finally:
+        _sponsor_reports_pending.discard(key)
+
+
+PERSIAN_DIGITS = str.maketrans('0123456789.%', '۰۱۲۳۴۵۶۷۸۹٫٪')
+DASHBOARD_TITLE = '🛡 مدیریت محافظ IP پاسارگارد'
+DASHBOARD_HEADINGS = ('📊 وضعیت سیستم', '👥 آمار کاربران', '🔍 آخرین بررسی', '💻 مصرف منابع')
+
+
+def fa_number(value: int | str) -> str:
+    return str(value).translate(PERSIAN_DIGITS)
+
+
+def ltr(text: str) -> str:
+    return f'\u2066{text}\u2069'
+
+
 def menu():
+    assert STORE
+    button = InlineKeyboardButton
+
+    def choices(key, options, label):
+        selected = STORE.number(key)
+        return [button(label(value) + (' ✓' if value == selected else ''), callback_data=f'{key}:{value}')
+                for value in options]
+
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton('📊 وضعیت', callback_data='status'), InlineKeyboardButton('🔎 بررسی الان', callback_data='check'), InlineKeyboardButton('💻 منابع', callback_data='resources')],
-        [InlineKeyboardButton('⏱ ۶۰ ثانیه', callback_data='interval:60'), InlineKeyboardButton('⏱ ۱۲۰ ثانیه', callback_data='interval:120'), InlineKeyboardButton('⏱ ۳۰۰ ثانیه', callback_data='interval:300')],
-        [InlineKeyboardButton('پنجره ۲ دقیقه', callback_data='window:120'), InlineKeyboardButton('پنجره ۵ دقیقه', callback_data='window:300')],
-        [InlineKeyboardButton('سقف ۱', callback_data='limit:1'), InlineKeyboardButton('سقف ۲', callback_data='limit:2'), InlineKeyboardButton('سقف ۳', callback_data='limit:3')],
-        [InlineKeyboardButton('⏸ توقف خودکار', callback_data='pause'), InlineKeyboardButton('▶️ ادامه', callback_data='resume')],
-        [InlineKeyboardButton('⚙️ راهنمای تنظیمات', callback_data='help')]
+        [button('📊 وضعیت', callback_data='status'), button('🔍 بررسی اکنون', callback_data='check'),
+         button('💻 منابع', callback_data='resources')],
+        choices('interval', (60, 120, 300), lambda value: f'{fa_number(value)} ثانیه'),
+        choices('window', (120, 300), lambda value: f'{fa_number(value // 60)} دقیقه'),
+        choices('limit', (1, 2, 3), lambda value: f'سقف {fa_number(value)}'),
+        [button('⏸ توقف خودکار', callback_data='pause'), button('▶️ ادامه', callback_data='resume')],
+        [button('⚙️ راهنمای تنظیمات', callback_data='help')],
     ])
+
+
+def scan_time(iso_time: str) -> str:
+    if iso_time.endswith('Z'):
+        iso_time = iso_time[:-1] + '+00:00'
+    try:
+        stamp = datetime.fromisoformat(iso_time)
+    except ValueError:
+        return 'نامشخص'
+    offset = stamp.strftime('%z')
+    clock = f'{stamp:%Y/%m/%d} ـ {stamp:%H:%M}'
+    if not offset:
+        return f'{ltr(fa_number(clock))} (منطقهٔ زمانی نامشخص)'
+    zone = 'UTC' if stamp.utcoffset() == timedelta(0) else f'UTC{offset[:3]}:{offset[3:]}'
+    return ltr(fa_number(f'{clock} {zone}'))
 
 
 def current_status() -> str:
     assert STORE and MONITOR
     s = STORE
-    mode = '🧪 آزمایشی (بدون قطع)' if s.number('dry_run') else '🔴 فعال (قطع خودکار)'
-    return (f'🛡 وضعیت PasarGuard IP Guard\n'
-            f'حالت: {mode}\n'
-            f'اسکن خودکار: {"⏸ متوقف" if s.number("paused") else "✅ روشن"}\n'
-            f'فاصله بررسی: {s.number("interval")} ثانیه\n'
-            f'بازه جمع‌آوری IP: {s.number("window")} ثانیه\n'
-            f'حد پیش‌فرض: {s.number("limit")} IP یکتا\n'
-            f'تأیید تخلف: {s.number("consecutive")} بررسی متوالی\n'
-            f'استثناها: {len(s.exemptions())}\n'
-            f'حدهای اختصاصی: {len(s.limits())}\n'
-            f'مسدودشده توسط بات: {len(s.blocks())}\n\n'
-            f'آخرین اجرا:\n{MONITOR.last.text()}\n\n'
-            f'{RESOURCES.summary()}')
+    mode = 'آزمایشی (بدون قطع)' if s.number('dry_run') else 'اجرایی (قطع خودکار)'
+    automatic = 'متوقف ⏸' if s.number('paused') else 'فعال 🟢'
+    window = s.number('window')
+    window_text = f'{fa_number(window)} ثانیه' if window % 60 else f'{fa_number(window // 60)} دقیقه'
+    system = [
+        f'حالت عملکرد: {mode}',
+        f'بررسی خودکار: {automatic}',
+        f'فاصلهٔ بررسی: {fa_number(s.number("interval"))} ثانیه',
+        f'بازهٔ جمع‌آوری {ltr("IP")}: {window_text}',
+        f'سقف پیش‌فرض: {fa_number(s.number("limit"))} {ltr("IP")} یکتا',
+        f'تأیید تخلف: {fa_number(s.number("consecutive"))} بررسی متوالی',
+    ]
+
+    scan = _last_dashboard_scan if MONITOR.last is _last_dashboard_scan else None
+    have_users = scan is not None and scan.listed
+    users = [
+        f'کاربران فعال (مشمول بررسی): {fa_number(scan.users) if have_users else "نامشخص"}',
+        f'استثناها: {fa_number(len(s.exemptions()))}',
+        f'حدهای اختصاصی: {fa_number(len(s.limits()))}',
+        f'مسدودشده توسط بات: {fa_number(len(s.blocks()))}',
+    ]
+    latest = ['هنوز بررسی‌ای ثبت نشده است.']
+    if scan is not None:
+        latest = [f'زمان: {scan_time(scan.time)}']
+        if have_users:
+            latest.extend([
+                f'بررسی‌شده: {fa_number(scan.sampled)} | بدون داده: {fa_number(scan.unknown)}',
+                f'متخلف: {fa_number(scan.violations)} | قطع‌شده: {fa_number(scan.disabled)}',
+            ])
+        else:
+            latest.append('نتیجهٔ بررسی در دسترس نیست.')
+        latest.append(f'خطاها: {fa_number(len(scan.errors))}')
+
+    sample = RESOURCES.last()
+    average = RESOURCES.average()
+    resources = ['هنوز آماری ثبت نشده است.']
+    if sample is not None:
+        ram = 'نامشخص' if sample.ram_mb is None else f'{fa_number(f"{sample.ram_mb:.1f}")} مگابایت'
+        if sample.ram_mb is not None and sample.ram_percent is not None:
+            ram += f' ({fa_number(f"{sample.ram_percent:.1f}%")})'
+        resources = [f'پردازنده ({ltr("CPU")}): {fa_number(f"{sample.cpu_percent:.1f}%")}',
+                     f'حافظه ({ltr("RAM")}): {ram}']
+        if average is not None and average.ram_mb is not None:
+            count = sum(item.ram_mb is not None for item in RESOURCES.history)
+            resources.append(f'میانگین حافظه در {fa_number(count)} بررسی: '
+                             f'{fa_number(f"{average.ram_mb:.1f}")} مگابایت')
+
+    sections = [DASHBOARD_TITLE]
+    for heading, lines in zip(DASHBOARD_HEADINGS, (system, users, latest, resources)):
+        sections.append(heading + '\n\n' + '\n'.join(lines))
+    return '\n\n━━━━━━━━━━━━━━\n\n'.join(sections)
+
+
+async def show_dashboard(update: Update, *, notice: str = '', sponsor: bool = True):
+    message = update.effective_message
+    if message is None:
+        return
+    body = current_status()
+    if notice:
+        body = f'{notice}\n\n{body}'
+    headings = (DASHBOARD_TITLE, *DASHBOARD_HEADINGS)
+    html_body = '\n'.join(f'<b>{escape(line)}</b>' if line in headings else escape(line)
+                          for line in body.split('\n'))
+
+    buttons = menu()
+    if sponsor and not notice:
+        await send_sponsored(update, body, buttons=buttons, html=html_body)
+    else:
+        await respond(update, html_body, reply_markup=buttons, parse_mode=ParseMode.HTML)
 
 
 HELP = '''دستورات مدیریت (فقط در پیام خصوصی ادمین):
+فرمان‌های نیازمند ورودی را می‌توانید بدون آرگومان بفرستید. برای لغو: /cancel
+
 /status یا /details  وضعیت و آخرین نتیجه
 /ping              بررسی پاسخ‌گویی بات بدون درخواست به پنل
 /check             بررسی فوری
@@ -202,66 +501,237 @@ def positive(raw: str, low: int, high: int) -> int:
     return n
 
 
+INPUT_PROMPTS = {
+    'limit': 'سقف IP را بین ۱ تا ۲۰ بفرستید.',
+    'interval': 'فاصلهٔ اسکن را بین ۳۰ تا ۳۶۰۰ ثانیه بفرستید.',
+    'window': 'بازهٔ جمع‌آوری را بین ۳۰ تا ۳۶۰۰ ثانیه بفرستید.',
+    'consecutive': 'تعداد تأییدهای متوالی را بین ۱ تا ۵ بفرستید.',
+    'mode': 'برای حالت آزمایشی dry و برای قطع خودکار live بفرستید.',
+    'exempt': 'نام کاربری را که می‌خواهید مستثنا کنید بفرستید.',
+    'unexempt': 'نام کاربری را که می‌خواهید از استثنا خارج کنید بفرستید.',
+    'override': 'نام کاربر و سقف IP را با فاصله بفرستید. نمونه: username 3',
+    'unoverride': 'نام کاربر را برای حذف سقف اختصاصی بفرستید.',
+    'user': 'نام کاربر مورد بررسی را بفرستید.',
+    'enable': 'نام کاربری را که بات غیرفعال کرده است بفرستید.',
+    'setpanel': 'نشانی HTTPS و کلید API پنل را با فاصله بفرستید.',
+}
+
+
+def cancel_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton('↩️ لغو و بازگشت', callback_data='cancel_input')]])
+
+
+async def ask_input(update: Update, command: str, *, invalid: bool = False):
+    text = INPUT_PROMPTS[command]
+    if invalid:
+        text = f'ورودی معتبر نیست.\n\n{text}'
+    await respond(update, text, pending=command, reply_markup=cancel_keyboard())
+
+
+async def cancel_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if authorized(update):
+        await show_dashboard(update, sponsor=False)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if authorized(update):
-        await reply(update, 'مدیریت محافظ IP پاسارگارد\n\n' + current_status(), menu())
+        await show_dashboard(update)
 
 
 async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if authorized(update):
-        await reply(update, '✅ بات روشن و پاسخ‌گو است. /status برای نتیجه اسکن.')
+        await respond(update, '✅ بات روشن و پاسخ‌گو است. /status برای نتیجه اسکن.')
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if authorized(update):
-        await reply(update, current_status(), menu())
+        await show_dashboard(update)
 
 
 async def resources_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if authorized(update):
-        await reply(update, RESOURCES.report(), menu())
+        await send_sponsored(update, RESOURCES.report(), buttons=menu(), limited=True)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if authorized(update):
-        await reply(update, HELP, menu())
+        await send_sponsored(update, HELP, buttons=menu())
 
 
-async def notify_admins(app: Application, message: str):
+async def notify_admins(app: Application, message: str, *, html: bool = False):
     async def one(chat_id):
         try:
-            await app.bot.send_message(chat_id=chat_id, text=message[:3900])
-        except Exception:
-            log.exception('Telegram notification failed for an admin')
-    await asyncio.gather(*(one(admin_id) for admin_id in ADMIN_IDS))
+            await app.bot.send_message(chat_id=chat_id, text=message[:3900],
+                                       parse_mode=ParseMode.HTML if html else None)
+        except Exception as exc:
+            record_failure(log, exc, 'ارسال اعلان به مدیر در تلگرام')
+    await asyncio.gather(*(one(admin_id) for admin_id in ADMIN_IDS if admin_id > 0))
 
 
-async def perform_check(app: Application) -> str:
+def error_message(title: str, failure: Failure) -> str:
+    lines = [f'<b>❌ {escape(title)}</b>', '', '━━━━━━━━━━━━━━', '',
+             f'<b>دلیل خطا:</b> {escape(failure.reason)}']
+    if failure.detail:
+        detail = re.sub(r'[0-9]+', lambda digits: fa_number(digits.group()), failure.detail)
+        lines.append(escape(detail))
+    lines.append(f'<b>مرحله:</b> {escape(failure.stage)}')
+    if failure.code is not None:
+        lines.append(f'<b>کد خطا:</b> {escape(ltr(fa_number(failure.code)))}')
+    lines.extend([f'<b>زمان:</b> {escape(scan_time(failure.time))}', '', '━━━━━━━━━━━━━━',
+                  '', '<b>💡 راهکار پیشنهادی</b>', '', escape(failure.advice)])
+    return '\n'.join(lines)
+
+
+async def operation_error(update: Update, exc: BaseException, title: str, stage: str, *, retry: str | None = None):
+    failure = record_failure(log, exc, stage)
+    if authorized(update) and update.effective_message:
+        try:
+            await respond(update, error_message(title, failure), parse_mode=ParseMode.HTML,
+                          pending=retry, reply_markup=cancel_keyboard() if retry else None)
+        except Exception as send_error:
+            record_failure(log, send_error, 'ارسال گزارش خطا به تلگرام')
+
+
+def scan_counts(result: ScanSummary) -> str:
+    if not result.listed:
+        return ''
+    return (f'کاربران مشمول بررسی: {fa_number(result.users)}\n'
+            f'بررسی‌شده: {fa_number(result.sampled)} | بدون داده: {fa_number(result.unknown)}\n'
+            f'متخلف: {fa_number(result.violations)} | قطع‌شده: {fa_number(result.disabled)}')
+
+
+def scan_error_message(result: ScanSummary, failures: list[Failure]) -> str:
+    partial = bool(result.sampled or result.unknown)
+    title = 'بخشی از بررسی کاربران ناموفق بود' if partial else 'بررسی کاربران ناموفق بود'
+    details = '\n\n'.join(error_message(title, failure) for failure in failures[:3])
+    if len(failures) > 3:
+        details += '\n\nجزئیات خطاهای دیگر در لاگ سرویس ثبت شده است.'
+    counts = scan_counts(result)
+    return details + f'\n\nخطاهای ثبت‌شده: {fa_number(len(result.errors))}' + (f'\n{counts}' if counts else '')
+
+
+def new_scan_failures(failures: list[Failure]) -> list[Failure]:
+    now = time.monotonic()
+    for signature, seen_at in list(_recent_scan_alerts.items()):
+        if now - seen_at >= SCAN_ALERT_INTERVAL:
+            del _recent_scan_alerts[signature]
+    new = []
+    for failure in failures:
+        signature = failure.signature
+        if signature not in _recent_scan_alerts:
+            _recent_scan_alerts[signature] = now
+            new.append(failure)
+    return new
+
+
+async def perform_check(app: Application, *, on_start=None) -> tuple[ScanSummary, Sample | None]:
+    global _last_dashboard_scan
     assert MONITOR
-    mark = RESOURCES.start()
-    result = await MONITOR.check()
-    sample = RESOURCES.finish(mark)
-    return result.text() + '\n\n' + RESOURCES.activity_text(sample)
+    monitor = MONITOR
+    if monitor.lock.locked():
+        return ScanSummary(busy=True), None
+    if monitor.panel is None:
+        return ScanSummary(skipped=True), None
+    mark = None
+    resource_failure = None
+    async def started():
+        nonlocal mark, resource_failure
+        if on_start is not None:
+            await on_start()
+        try:
+            mark = RESOURCES.start()
+        except Exception as exc:
+            resource_failure = record_failure(log, exc, 'شروع اندازه‌گیری منابع اسکن')
+
+    result = await monitor.check(on_start=started)
+    if result.busy or result.skipped:
+        return result, None
+    sample = None
+    if resource_failure is not None:
+        result.errors.append(resource_failure)
+    if mark is not None:
+        try:
+            sample = RESOURCES.finish(mark)
+        except Exception as exc:
+            result.errors.append(record_failure(log, exc, 'ثبت مصرف منابع اسکن'))
+    if monitor is MONITOR and result is monitor.last:
+        _last_dashboard_scan = result
+    return result, sample
 
 
-async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if authorized(update):
-        await reply(update, '⏳ بررسی کاربران شروع شد؛ نتیجه بعد از پایان ارسال می‌شود.')
-        await reply(update, await perform_check(context.application))
+async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if not authorized(update) or not update.effective_message:
+        return False
+    view = current_interaction(update)
+    token = _interaction.set(view)
+    try:
+        return await show_scan(update, context, view)
+    except TelegramError as exc:
+        record_failure(log, exc, 'ارسال نتیجهٔ بررسی دستی')
+        return False
+    except Exception as exc:
+        await operation_error(update, exc, 'بررسی کاربران ناموفق بود', 'آماده‌سازی گزارش بررسی دستی')
+        return False
+    finally:
+        if view.session.scan_revision == view.revision:
+            view.session.scan_revision = None
+        _interaction.reset(token)
+
+
+async def show_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, view: Interaction) -> bool:
+    async def progress():
+        try:
+            await respond(update, '<b>⏳ بررسی کاربران در حال انجام است</b>\n\nنتیجه در همین پیام نمایش داده می‌شود.',
+                          parse_mode=ParseMode.HTML)
+        except TelegramError as exc:
+            record_failure(log, exc, 'نمایش پیشرفت بررسی دستی')
+
+    try:
+        result, sample = await perform_check(context.application, on_start=progress)
+    except Exception as exc:
+        await operation_error(update, exc, 'بررسی کاربران ناموفق بود', 'آماده‌سازی یا ثبت نتیجهٔ بررسی دستی')
+        return False
+    if view.revision != view.session.revision:
+        return False
+    if result.busy:
+        await respond(update, SCAN_BUSY, parse_mode=ParseMode.HTML)
+        return False
+    if result.skipped:
+        await respond(update, PANEL_NOT_CONFIGURED)
+        return False
+    if result.errors:
+        unique = list({failure.signature: failure for failure in result.errors}.values())
+        await respond(update, scan_error_message(result, unique), parse_mode=ParseMode.HTML)
+    else:
+        info = ''
+        if result.unknown:
+            info = ('\n\nبرای کاربرانِ بدون داده، گزارش IP نودها و تنظیمات Xray را بررسی کنید.'
+                    ' نبود داده به معنی آفلاین بودن کاربر نیست.')
+        title = 'نتیجهٔ بررسی کاربران'
+        details = (f'\n\nزمان: {scan_time(result.time)}\n{scan_counts(result)}{info}\n\n'
+                   f'{RESOURCES.activity_text(sample).translate(PERSIAN_DIGITS)}')
+        html = f'<b>{title}</b>{escape(details)}'
+        if result.unknown and not result.sampled:
+            await respond(update, html, parse_mode=ParseMode.HTML)
+        else:
+            await send_sponsored(update, title + details, html=html, limited=True)
+    return True
 
 
 async def scheduled(context: ContextTypes.DEFAULT_TYPE):
-    assert STORE
-    if STORE.number('paused'):
-        return
-    if PANEL is None:
-        log.info('scheduled scan skipped: panel is not configured yet')
-        return
     try:
-        summary = await perform_check(context.application)
-        log.info('scheduled scan: %s', summary.replace('\n', ' | '))
-    except Exception:
-        log.exception('Unexpected scanner failure')
+        if STORE.number('paused'):
+            return
+        result, _ = await perform_check(context.application)
+    except Exception as exc:
+        result = ScanSummary(errors=[record_failure(log, exc, 'آماده‌سازی یا ثبت نتیجهٔ بررسی خودکار')])
+    if result.busy or result.skipped:
+        return
+    log.info('Scheduled scan: listed=%s users=%d sampled=%d unknown=%d disabled=%d errors=%d',
+             result.listed, result.users, result.sampled, result.unknown, result.disabled, len(result.errors))
+    new = new_scan_failures(result.errors)
+    if new:
+        await notify_admins(context.application, scan_error_message(result, new), html=True)
 
 
 def reschedule(app: Application):
@@ -281,75 +751,79 @@ async def change_setting(update: Update, context: ContextTypes.DEFAULT_TYPE, key
         # Interval and lookback window stay in sync by default.
         STORE.set_scan_period(number)
         reschedule(context.application)
-        confirmation = (f'✅ فاصله بررسی = {number} ثانیه\n'
-                        f'✅ بازه شمارش IP = {number} ثانیه\n'
-                        '⚠️ فقط نمونه‌های مشاهده‌شده در اسکن‌ها در تاریخچه ثبت می‌شوند.')
+        confirmation = 'فاصلهٔ بررسی و بازهٔ شمارش با هم به‌روزرسانی شدند.'
     else:
         STORE.set(key, number)
         if key in ('limit', 'window', 'consecutive'):
             STORE.clear_all_strikes()
-        confirmation = f'✅ {key} = {number}'
-    await reply(update, confirmation + '\n\n' + current_status(), menu())
+        confirmation = 'تنظیمات ذخیره شد.'
+    await show_dashboard(update, notice=confirmation)
 
 
 async def limit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     try:
         await change_setting(update, context, 'limit', context.args[0])
-    except (IndexError, ValueError) as exc:
-        await reply(update, str(exc) or 'نمونه: /limit 2')
+    except (IndexError, ValueError):
+        await ask_input(update, 'limit', invalid=bool(context.args))
 
 
 async def interval_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     try:
         await change_setting(update, context, 'interval', context.args[0])
-    except (IndexError, ValueError) as exc:
-        await reply(update, str(exc) or 'نمونه: /interval 120')
+    except (IndexError, ValueError):
+        await ask_input(update, 'interval', invalid=bool(context.args))
 
 
 async def window_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     try:
         await change_setting(update, context, 'window', context.args[0])
-    except (IndexError, ValueError) as exc:
-        await reply(update, str(exc) or 'نمونه: /window 120')
+    except (IndexError, ValueError):
+        await ask_input(update, 'window', invalid=bool(context.args))
 
 
 async def consecutive_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     try:
         await change_setting(update, context, 'consecutive', context.args[0])
-    except (IndexError, ValueError) as exc:
-        await reply(update, str(exc) or 'نمونه: /consecutive 2')
+    except (IndexError, ValueError):
+        await ask_input(update, 'consecutive', invalid=bool(context.args))
 
 
 async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     if context.args == ['dry']:
         STORE.set('dry_run', 1)
-        await reply(update, '🧪 حالت آزمایشی فعال شد. هیچ کاربری خودکار قطع نمی‌شود.')
+        await respond(update, '🧪 حالت آزمایشی فعال شد. هیچ کاربری خودکار قطع نمی‌شود.')
     elif context.args == ['live']:
         # Never convert confirmations collected during DRY mode into an
         # immediate disable on the first LIVE scan.
         if STORE.number('dry_run'):
             STORE.clear_all_strikes()
         STORE.set('dry_run', 0)
-        await reply(update, '🔴 قطع خودکار فعال شد. شمارنده تخلف‌های قبلی صفر شد؛ تأیید تخلف از ابتدا شروع می‌شود.')
+        await respond(update, '🔴 قطع خودکار فعال شد. شمارنده تخلف‌های قبلی صفر شد؛ تأیید تخلف از ابتدا شروع می‌شود.')
     else:
-        await reply(update, 'نمونه: /mode dry یا /mode live')
+        await ask_input(update, 'mode', invalid=bool(context.args))
 
 
 async def pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if authorized(update):
         STORE.set('paused', 1)
-        await reply(update, '⏸ اسکن زمان‌بندی‌شده متوقف شد. /check هنوز کار می‌کند.')
+        if update.callback_query:
+            await show_dashboard(update, sponsor=False)
+        else:
+            await respond(update, '⏸ اسکن زمان‌بندی‌شده متوقف شد. /check هنوز کار می‌کند.')
 
 
 async def resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if authorized(update):
         STORE.set('paused', 0)
-        await reply(update, '▶️ اسکن زمان‌بندی‌شده فعال شد.')
+        if update.callback_query:
+            await show_dashboard(update, sponsor=False)
+        else:
+            await respond(update, '▶️ اسکن زمان‌بندی‌شده فعال شد.')
 
 
 async def exempt_command(update: Update, context: ContextTypes.DEFAULT_TYPE, active: bool):
@@ -357,9 +831,9 @@ async def exempt_command(update: Update, context: ContextTypes.DEFAULT_TYPE, act
     try:
         name = arg_username(context.args[0])
         STORE.exempt(name, active)
-        await reply(update, f'✅ {name} {"مستثنی شد" if active else "از استثنا خارج شد"}.')
-    except (IndexError, ValueError) as exc:
-        await reply(update, str(exc) or 'نمونه: /exempt username')
+        await respond(update, f'✅ {name} {"مستثنی شد" if active else "از استثنا خارج شد"}.')
+    except (IndexError, ValueError):
+        await ask_input(update, 'exempt' if active else 'unexempt', invalid=bool(context.args))
 
 
 async def override_command(update: Update, context: ContextTypes.DEFAULT_TYPE, clear: bool):
@@ -368,9 +842,9 @@ async def override_command(update: Update, context: ContextTypes.DEFAULT_TYPE, c
         name = arg_username(context.args[0])
         value = None if clear else positive(context.args[1], 1, 20)
         STORE.set_limit(name, value)
-        await reply(update, f'✅ سقف IP اختصاصی {name}: {"حذف شد" if clear else value}')
-    except (IndexError, ValueError) as exc:
-        await reply(update, str(exc) or 'نمونه: /override username 3')
+        await respond(update, f'✅ سقف IP اختصاصی {name}: {"حذف شد" if clear else value}')
+    except (IndexError, ValueError):
+        await ask_input(update, 'unoverride' if clear else 'override', invalid=bool(context.args))
 
 
 async def exceptions_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -379,113 +853,164 @@ async def exceptions_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     overrides = STORE.limits()
     text = 'کاربران مستثنی:\n' + ('\n'.join(excs[:50]) if excs else '—')
     text += '\n\nسقف اختصاصی:\n' + ('\n'.join(f'{name}: {limit}' for name, limit in sorted(overrides.items())[:50]) if overrides else '—')
-    await reply(update, text)
+    await respond(update, text)
 
 
 async def one_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     if PANEL is None:
-        await reply(update, PANEL_NOT_CONFIGURED)
+        await respond(update, PANEL_NOT_CONFIGURED)
         return
     try:
         name = arg_username(context.args[0])
+    except (IndexError, ValueError):
+        await ask_input(update, 'user', invalid=bool(context.args))
+        return
+    stage = 'دریافت حساب کاربر از پنل'
+    try:
         u = await PANEL.user(name)
-        ips, nodes = await PANEL.online_ips(u['id'])
+        uid = u.get('id')
+        if type(uid) is not int:
+            raise PanelResponseError('invalid_user_list')
+        stage = 'دریافت آدرس‌های IP کاربر از نودها'
+        ips, nodes = await PANEL.online_ips(uid)
+        stage = 'خواندن تنظیمات و تاریخچهٔ کاربر از دیتابیس'
         limit = STORE.limits().get(name, STORE.number('limit'))
         window = STORE.number('window')
-        history = STORE.observed_ips(u['id'], window)
-        await reply(update, f'کاربر: {name}\nوضعیت: {u.get("status")}\n'
-                    f'IPهای همین لحظه: {len(ips)}\n'
-                    f'IPهای ثبت‌شده در {window} ثانیه اخیر: {len(history)} / {limit}\n'
-                    f'نودهای گزارش‌دهنده: {nodes}\n'
-                    + ('\n'.join(sorted(history)[:80]) if history else 'هنوز IP معتبری در بازه ثبت نشده است.'))
-    except (IndexError, ValueError, KeyError) as exc:
-        await reply(update, str(exc) or 'نمونه: /user username')
+        history = STORE.observed_ips(uid, window)
     except Exception as exc:
-        await reply(update, f'خطای API: {str(exc)[:220]}')
+        await operation_error(update, exc, 'بررسی کاربر ناموفق بود', stage)
+        return
+    status = u.get('status')
+    status = status if status in ('active', 'disabled', 'limited', 'expired', 'on_hold', 'on-hold') else 'نامشخص'
+    online = f'IPهای همین لحظه: {fa_number(len(ips))}' if nodes else 'هیچ نودی دادهٔ IP گزارش نکرد.'
+    await respond(update, f'کاربر: {name}\nوضعیت: {status}\n{online}\n'
+                f'IPهای ثبت‌شده در {fa_number(window)} ثانیهٔ اخیر: {fa_number(len(history))} / {fa_number(limit)}\n'
+                f'نودهای گزارش‌دهنده: {fa_number(nodes)}\n'
+                + ('\n'.join(sorted(history)[:80]) if history else 'هنوز IP معتبری در بازه ثبت نشده است.'))
 
 
 async def blocks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     records = STORE.blocks()
     text = f'کاربران قطع‌شده توسط بات: {len(records)}\n' + '\n'.join(f'{r["username"]} - {r["blocked_at"]}' for r in records[:60])
-    await reply(update, text)
+    await respond(update, text)
 
 
 async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     assert STORE
     url, api_key = STORE.panel_config()
-    masked_key = api_key[:4] + '*' * max(0, len(api_key) - 8) + api_key[-4:] if api_key else '(تنظیم نشده)'
-    await reply(update, f'آدرس پنل: {url or "(تنظیم نشده)"}\nکلید API: {masked_key}')
+    try:
+        address = urlsplit(url)
+        if address.username is not None or address.query or address.fragment:
+            url = '(آدرس نیاز به تنظیم دوباره دارد)'
+    except ValueError:
+        url = '(آدرس نامعتبر)'
+    masked_key = '••••••••' if api_key else '(تنظیم نشده)'
+    await respond(update, f'آدرس پنل: {url or "(تنظیم نشده)"}\nکلید API: {masked_key}')
 
 
 async def setpanel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     global PANEL, MONITOR
+    if len(context.args) != 2:
+        await ask_input(update, 'setpanel', invalid=bool(context.args))
+        return
+    if MONITOR and MONITOR.lock.locked():
+        await respond(update, 'بررسی در حال اجراست؛ بعد از پایان دوباره تلاش کنید.')
+        return
+    url, api_key = context.args
+    url = url.rstrip('/')
     try:
-        if len(context.args) < 2:
-            await reply(update, 'نمونه: /setpanel https://panel.example.com pg_key_xxx')
-            return
-        url = context.args[0].rstrip("/")
-        api_key = context.args[1]
-        if not (url.startswith("https://") or url.startswith("http://localhost") or url.startswith("http://127.0.0.1")):
-            await reply(update, 'آدرس باید با https:// شروع شود (یا http://localhost برای تست).')
-            return
+        panel = PasarGuard(url, api_key)
+    except ValueError as exc:
+        await operation_error(update, exc, 'تنظیم پنل ناموفق بود', 'اعتبارسنجی نشانی و کلید پنل', retry='setpanel')
+        return
+    try:
         STORE.set_panel_config(url, api_key)
-        previous = PANEL
-        PANEL = PasarGuard(url, api_key)
-        if previous is not None:
-            await previous.close()
+    except sqlite3.Error as exc:
+        await operation_error(update, exc, 'تنظیم پنل ناموفق بود', 'ذخیرهٔ تنظیمات پنل در دیتابیس', retry='setpanel')
+        await panel.close()
+        return
 
-        async def notifier(text: str):
-            await notify_admins(context.application, text)
-        MONITOR = Monitor(PANEL, STORE, notifier)
-        await reply(update, '✅ تنظیمات پنل ذخیره شد و بات با پنل جدید به‌روزرسانی شد.\nاسکن زمانبندیشده از همین حالا فعال است؛ /check برای بررسی فوری.')
-    except Exception as exc:
-        await reply(update, f'خطا: {str(exc)[:220]}')
+    async def notifier(text: str):
+        await notify_admins(context.application, text)
+
+    previous = PANEL
+    PANEL, MONITOR = panel, Monitor(panel, STORE, notifier)
+    if previous is not None:
+        await previous.close()
+    await respond(update, 'تنظیمات پنل ذخیره شد. برای بررسی اتصال، /check را بفرستید.')
 
 
 async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     try:
         name = arg_username(context.args[0])
-        await reply(update, await MONITOR.enable_blocked(name))
-    except (IndexError, ValueError) as exc:
-        await reply(update, str(exc) or 'نمونه: /enable username')
+    except (IndexError, ValueError):
+        await ask_input(update, 'enable', invalid=bool(context.args))
+        return
+    try:
+        await respond(update, await MONITOR.enable_blocked(name))
     except Exception as exc:
-        await reply(update, f'فعال‌سازی ناموفق: {str(exc)[:220]}')
+        stage = 'خواندن یا ثبت وضعیت حساب در دیتابیس' if isinstance(exc, sqlite3.Error) else 'فعال‌سازی حساب در پنل'
+        await operation_error(update, exc, 'فعال‌سازی کاربر ناموفق بود', stage)
+
+
+CALLBACK_VIEWS = {
+    'status': status, 'help': help_command, 'resources': resources_command,
+    'pause': pause, 'resume': resume, 'cancel_input': cancel_input,
+}
+CALLBACK_SETTINGS = {'limit', 'interval', 'window'}
 
 
 async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not authorized(update): return
-    # A callback must be acknowledged promptly, before API scans (40s+).
+    if not authorized(update):
+        return
+    query = update.callback_query
+    code = query.data or ''
+    key, _, value = code.partition(':')
+    source = update.effective_message
+    session = dashboard_session(update)
+    source_id = getattr(source, 'message_id', None)
+    own_message = not isinstance(source, Message) or (
+        source.from_user is not None and source.from_user.id == context.bot.id
+    )
+    actionable = (
+        own_message and type(source_id) is int and getattr(source, 'chat_id', None) == update.effective_chat.id
+        and (session.message is None or session.message.message_id == source_id)
+        and (code in CALLBACK_VIEWS or code == 'check' or key in CALLBACK_SETTINGS)
+    )
+    repeated_scan = (actionable and code == 'check'
+                     and session.scan_revision is not None and session.scan_revision == session.revision)
+    view = begin_interaction(update, session) if actionable and not repeated_scan else None
+    if view is not None and code == 'check':
+        session.scan_revision = view.revision
     try:
-        await update.callback_query.answer()
-    except BadRequest as exc:
-        log.warning('Stale Telegram callback: %s', exc)
-    code = update.callback_query.data or ''
-    if code == 'status':
-        await status(update, context)
-    elif code == 'check':
-        await check_command(update, context)
-    elif code == 'help':
-        await help_command(update, context)
-    elif code == 'resources':
-        await resources_command(update, context)
-    elif code == 'pause':
-        await pause(update, context)
-    elif code == 'resume':
-        await resume(update, context)
-    elif code.startswith('limit:'):
-        try: await change_setting(update, context, 'limit', code.split(':', 1)[1])
-        except ValueError: await reply(update, 'عدد معتبر نیست.')
-    elif code.startswith('interval:'):
-        try: await change_setting(update, context, 'interval', code.split(':', 1)[1])
-        except ValueError: await reply(update, 'عدد معتبر نیست.')
-    elif code.startswith('window:'):
-        try: await change_setting(update, context, 'window', code.split(':', 1)[1])
-        except ValueError: await reply(update, 'عدد معتبر نیست.')
+        if repeated_scan:
+            await query.answer(text=SCAN_BUSY.replace('<b>', '').replace('</b>', ''))
+        else:
+            await query.answer()
+    except TelegramError as exc:
+        record_failure(log, exc, 'تأیید دریافت رویداد دکمهٔ تلگرام')
+    if view is None:
+        return
+    token = _interaction.set(view)
+    try:
+        if code == 'check':
+            context.application.create_task(check_command(update, context), update=update)
+        elif code in CALLBACK_VIEWS:
+            await CALLBACK_VIEWS[code](update, context)
+        else:
+            try:
+                await change_setting(update, context, key, value)
+            except ValueError:
+                await respond(update, 'عدد معتبر نیست.')
+    except Exception as exc:
+        await handle_error(update, SimpleNamespace(error=exc))
+    finally:
+        _interaction.reset(token)
 
 
 async def post_init(app: Application):
@@ -502,11 +1027,93 @@ async def post_shutdown(app: Application):
         await PANEL.close()
 
 
+async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    exc = context.error
+    if not isinstance(update, Update) or not authorized(update):
+        record_failure(log, exc, 'پردازش رویداد تلگرام')
+        return
+    if update.callback_query:
+        command = (update.callback_query.data or '').partition(':')[0]
+    else:
+        text = getattr(update.effective_message, 'text', '') or ''
+        command = text.partition(' ')[0].partition('@')[0].removeprefix('/')
+    operation = {
+        'start': 'نمایش داشبورد', 'status': 'خواندن وضعیت', 'details': 'خواندن وضعیت',
+        'check': 'بررسی کاربران', 'resources': 'نمایش مصرف منابع', 'help': 'نمایش راهنما',
+        'setpanel': 'تنظیم پنل', 'panel': 'خواندن تنظیمات پنل',
+        'user': 'بررسی کاربر', 'enable': 'فعال‌سازی حساب',
+        'limit': 'تنظیم سقف IP', 'interval': 'تنظیم فاصلهٔ بررسی', 'window': 'تنظیم بازهٔ جمع‌آوری',
+        'consecutive': 'تنظیم تعداد تأیید تخلف', 'mode': 'تغییر حالت عملکرد',
+        'pause': 'توقف بررسی خودکار', 'resume': 'ادامهٔ بررسی خودکار',
+        'exempt': 'ثبت استثنا', 'unexempt': 'حذف استثنا',
+        'override': 'تنظیم سقف اختصاصی', 'unoverride': 'حذف سقف اختصاصی',
+        'exceptions': 'خواندن استثناها', 'blocks': 'خواندن حساب‌های غیرفعال',
+    }.get(command, 'پردازش فرمان تلگرام')
+    stage = f'{operation} در دیتابیس' if isinstance(exc, sqlite3.Error) else operation
+    await operation_error(update, exc, f'{operation} ناموفق بود', stage)
+
+
+COMMANDS = {
+    'start': start, 'help': help_command, 'ping': ping, 'status': status, 'details': status,
+    'check': check_command, 'limit': limit_command, 'interval': interval_command,
+    'window': window_command, 'consecutive': consecutive_command, 'mode': mode_command,
+    'pause': pause, 'resume': resume, 'exceptions': exceptions_command, 'user': one_user,
+    'blocks': blocks_command, 'enable': enable_command, 'panel': panel_command,
+    'setpanel': setpanel_command, 'resources': resources_command, 'cancel': cancel_input,
+    'exempt': partial(exempt_command, active=True),
+    'unexempt': partial(exempt_command, active=False),
+    'override': partial(override_command, clear=False),
+    'unoverride': partial(override_command, clear=True),
+}
+
+
+async def run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, *, handler):
+    if not authorized(update) or not update.effective_message:
+        return
+    view = begin_interaction(update, dashboard_session(update))
+    token = _interaction.set(view)
+    try:
+        if handler is check_command:
+            view.session.scan_revision = view.revision
+            context.application.create_task(handler(update, context), update=update)
+        else:
+            await handler(update, context)
+    except Exception as exc:
+        await handle_error(update, SimpleNamespace(error=exc))
+    finally:
+        _interaction.reset(token)
+
+
+async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not authorized(update) or not update.effective_message:
+        return
+    pending = dashboard_session(update).pending
+    text = (update.effective_message.text or '').strip()
+    if pending and text and not text.startswith('/'):
+        context.args = text.split()
+        await run_command(update, context, handler=COMMANDS[pending])
+        return
+
+    async def unexpected(event, _):
+        if pending:
+            await ask_input(event, pending, invalid=True)
+        else:
+            await respond(event, 'این پیام یا فرمان پشتیبانی نمی‌شود. برای دیدن فرمان‌ها، /help را بفرستید.')
+
+    await run_command(update, context, handler=unexpected)
+
+
 def main():
     global STORE, PANEL, MONITOR
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(LibraryLogFilter())
     if not TOKEN or not ADMIN_IDS:
         raise SystemExit('Configure TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_IDS in .env')
-    STORE = Store(os.environ.get('GUARD_DB', str(Path(__file__).resolve().parent / 'data' / 'guard.sqlite3')))
+    try:
+        STORE = Store(os.environ.get('GUARD_DB', str(Path(__file__).resolve().parent / 'data' / 'guard.sqlite3')))
+    except (OSError, sqlite3.Error) as exc:
+        record_failure(log, exc, 'باز کردن دیتابیس هنگام راه‌اندازی')
+        raise SystemExit('Could not open the PGIPGuard database; check the service log.') from None
     PANEL = build_panel()
     builder = Application.builder().token(TOKEN).post_init(post_init).post_shutdown(post_shutdown)
     app = builder.build()
@@ -515,33 +1122,23 @@ def main():
         await notify_admins(app, text)
 
     MONITOR = Monitor(PANEL, STORE, notifier)
-    commands = {
-        'start': start, 'help': help_command, 'ping': ping, 'status': status, 'details': status,
-        'check': check_command, 'limit': limit_command, 'interval': interval_command,
-        'window': window_command,
-        'consecutive': consecutive_command, 'mode': mode_command, 'pause': pause,
-        'resume': resume, 'exceptions': exceptions_command, 'user': one_user,
-        'blocks': blocks_command, 'enable': enable_command,
-        'panel': panel_command,
-        'setpanel': setpanel_command,
-        'resources': resources_command,
-    }
-    for name, handler in commands.items():
-        app.add_handler(CommandHandler(name, handler))
-    app.add_handler(CommandHandler('exempt', lambda u, c: exempt_command(u, c, True)))
-    app.add_handler(CommandHandler('unexempt', lambda u, c: exempt_command(u, c, False)))
-    app.add_handler(CommandHandler('override', lambda u, c: override_command(u, c, False)))
-    app.add_handler(CommandHandler('unoverride', lambda u, c: override_command(u, c, True)))
-    app.add_handler(CommandHandler('panel', panel_command))
-    app.add_handler(CommandHandler('setpanel', setpanel_command))
+    for name, handler in COMMANDS.items():
+        app.add_handler(CommandHandler(name, partial(run_command, handler=handler)))
     app.add_handler(CallbackQueryHandler(callback))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE, text_input))
 
-    async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
-        log.error('Telegram handler failure: %r', context.error, exc_info=context.error)
     app.add_error_handler(handle_error)
     log.info('Starting Telegram guard in polling mode')
-    app.run_polling(drop_pending_updates=True, allowed_updates=['message', 'callback_query'])
+    try:
+        app.run_polling(drop_pending_updates=True, allowed_updates=['message', 'callback_query'])
+    except InvalidToken as exc:
+        record_failure(log, exc, 'احراز هویت بات در تلگرام')
+        raise SystemExit('Telegram rejected the bot token. Check TELEGRAM_BOT_TOKEN.') from None
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception as exc:
+        record_failure(log, exc, 'راه‌اندازی یا اجرای سرویس بات')
+        raise SystemExit('PGIPGuard stopped; check the protected service log.') from None

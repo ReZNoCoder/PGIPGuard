@@ -14,7 +14,10 @@ if [ -f "$UNIT" ]; then
   echo "Existing unit found: $UNIT. Not overwriting." >&2; exit 1
 fi
 APP_USER="$(stat -c %U "$HERE/bot.py")"
-case "$HERE" in *' '*|*'%') echo "Path contains a character unsuitable for this simple installer" >&2; exit 1;; esac
+case "$HERE" in
+  /|*[[:space:][:cntrl:]]*|*%*|*\\*|*\"*|*\'*) echo "Invalid install directory for systemd" >&2; exit 1;;
+esac
+[ "$APP_USER" != UNKNOWN ] || { echo "Cannot resolve the service account" >&2; exit 1; }
 cat > "$UNIT" <<EOF
 [Unit]
 Description=PasarGuard IP Guard Telegram Bot

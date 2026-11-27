@@ -4,7 +4,7 @@ set -Eeuo pipefail
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 TARGET_DIR="${1:-/root/pasarguard-ip-guard}"
 SERVICE="pasarguard-ip-guard"
-TARGET_DIR="$(realpath -m "$TARGET_DIR")"
+TARGET_DIR="$(realpath -m -- "$TARGET_DIR")"
 if [ "$SOURCE_DIR" = "$TARGET_DIR" ]; then
   echo "ERROR: Extract upgrade archive to a different directory from the existing installation." >&2
   exit 1
@@ -25,51 +25,68 @@ if ! systemctl cat "$SERVICE" >/dev/null 2>&1; then
   echo "ERROR: systemd service $SERVICE not found; manual deployment required." >&2
   exit 1
 fi
-# Run tests before touching the live installation.
 cd "$SOURCE_DIR"
-"$TARGET_DIR/.venv/bin/python" -m py_compile bot.py guard.py resusage.py
+"$TARGET_DIR/.venv/bin/python" -m py_compile bot.py guard.py diagnostics.py resusage.py
 "$TARGET_DIR/.venv/bin/python" -m unittest discover -s tests -q
+
+files=(bot.py guard.py diagnostics.py resusage.py requirements.txt VERSION LICENSE
+       README.md README.fa.md README.en.md CHANGELOG.fa.md UPGRADE.fa.md
+       install.sh install-service.sh upgrade.sh pgipguard-cli.sh
+       pasarguard-ip-guard.service.example .env.example tests/*.py)
+for file in "${files[@]}"; do
+  [ -f "$SOURCE_DIR/$file" ] || { echo "Missing upgrade file: $file" >&2; exit 1; }
+done
+owner="$(stat -c '%u:%g' "$TARGET_DIR/bot.py")"
+mkdir -p -- "$TARGET_DIR/backups"
+BACKUP="$(mktemp -d "$TARGET_DIR/backups/upgrade-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
+mkdir -- "$BACKUP/tests"
+
+changed=0
+rollback() {
+  local status=$? file restore_failed=0
+  trap - EXIT
+  if [ "$changed" -eq 1 ]; then
+    echo "Upgrade interrupted; restoring previous files from $BACKUP." >&2
+    systemctl stop "$SERVICE" || restore_failed=1
+    for file in "${files[@]}"; do
+      if [ -e "$BACKUP/$file" ] || [ -L "$BACKUP/$file" ]; then
+        cp -a --remove-destination -- "$BACKUP/$file" "$TARGET_DIR/$file" || restore_failed=1
+      else
+        rm -f -- "$TARGET_DIR/$file" || restore_failed=1
+      fi
+    done
+  fi
+  if [ "$restore_failed" -eq 0 ]; then
+    systemctl restart "$SERVICE" || restore_failed=1
+  fi
+  if [ "$restore_failed" -ne 0 ]; then
+    echo "Recovery could not finish; inspect the service and backup at $BACKUP." >&2
+  fi
+  exit "$status"
+}
+
 printf '\nTests passed. Stopping existing service...\n'
 systemctl stop "$SERVICE"
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-BACKUP="$TARGET_DIR/backups/upgrade-$STAMP"
-mkdir -p "$BACKUP"
-chmod 700 "$BACKUP"
-for file in .env bot.py guard.py resusage.py README.fa.md UPGRADE.fa.md requirements.txt; do
-  if [ -e "$TARGET_DIR/$file" ]; then cp -a "$TARGET_DIR/$file" "$BACKUP/"; fi
+trap rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for file in .env "${files[@]}"; do
+  if [ -e "$TARGET_DIR/$file" ] || [ -L "$TARGET_DIR/$file" ]; then
+    cp -a -- "$TARGET_DIR/$file" "$BACKUP/$file"
+  fi
 done
-# Backup local SQLite after the service has stopped. Custom GUARD_DB paths
-# outside data/ require a separate operator backup.
-if [ -d "$TARGET_DIR/data" ]; then cp -a "$TARGET_DIR/data" "$BACKUP/data"; fi
-owner="$(stat -c '%u:%g' "$TARGET_DIR/bot.py")"
-for file in bot.py guard.py resusage.py README.fa.md UPGRADE.fa.md requirements.txt VERSION; do
-  cp "$SOURCE_DIR/$file" "$TARGET_DIR/$file"
-  chown "$owner" "$TARGET_DIR/$file"
+# Copy the default SQLite data only while the service is stopped.
+if [ -d "$TARGET_DIR/data" ]; then cp -a -- "$TARGET_DIR/data" "$BACKUP/data"; fi
+mkdir -p -- "$TARGET_DIR/tests"
+changed=1
+for file in "${files[@]}"; do
+  cp --remove-destination -- "$SOURCE_DIR/$file" "$TARGET_DIR/$file"
+  chown -- "$owner" "$TARGET_DIR/$file"
 done
-mkdir -p "$TARGET_DIR/tests"
-for test_file in "$SOURCE_DIR"/tests/*.py; do
-  cp "$test_file" "$TARGET_DIR/tests/"
-  chown "$owner" "$TARGET_DIR/tests/$(basename "$test_file")"
-done
-# There is no migration to run by hand; SQLite tables are updated on startup.
-if ! systemctl restart "$SERVICE" || ! systemctl is-active --quiet "$SERVICE"; then
-  echo "ERROR: Restart failed; rolling back code." >&2
-  for file in bot.py guard.py resusage.py README.fa.md UPGRADE.fa.md requirements.txt; do
-    if [ -f "$BACKUP/$file" ]; then cp -a "$BACKUP/$file" "$TARGET_DIR/$file"; fi
-  done
-  systemctl restart "$SERVICE" || true
-  exit 1
-fi
+systemctl restart "$SERVICE"
 sleep 3
-if ! systemctl is-active --quiet "$SERVICE"; then
-  echo "ERROR: Service did not stay running; rolling back code." >&2
-  for file in bot.py guard.py resusage.py README.fa.md UPGRADE.fa.md requirements.txt; do
-    if [ -f "$BACKUP/$file" ]; then cp -a "$BACKUP/$file" "$TARGET_DIR/$file"; fi
-  done
-  systemctl restart "$SERVICE" || true
-  exit 1
-fi
+systemctl is-active --quiet "$SERVICE"
+trap - EXIT INT TERM
 printf '\nUpgrade complete. Backup: %s\n' "$BACKUP"
-printf 'IMPORTANT: Set /mode dry, then repeat /interval N once to sync interval + window.\n'
 printf 'Check /status, /user TEST_USER and /check before /mode live.\n'
 systemctl --no-pager --full status "$SERVICE" | head -n 16 || true
