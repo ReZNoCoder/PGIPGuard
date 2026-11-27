@@ -340,7 +340,7 @@ while true; do
   echo " 13) Switch bot version (published tags)"
   echo "  0) Exit"
   echo "+==================================================+"
-  echo "  Panel URL and API key are changed ONLY inside the bot: /setpanel https://panel.example.com pg_key_xxx"
+  echo "  Configure the panel inside the bot with /setpanel."
   read -r -p "Choice: " choice </dev/tty || exit 0
   case "$choice" in
     1) do_status;;

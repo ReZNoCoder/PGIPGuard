@@ -36,7 +36,7 @@ class PanelCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_settings_require_an_admin_in_private_chat(self):
         self.update.effective_chat.type = 'group'
-        context = SimpleNamespace(args=['https://new.example.test', 'test-key'])
+        context = SimpleNamespace(args=['https://new.example.test', 'admin', 'test-password'])
         await bot.setpanel_command(self.update, context)
         self.update.effective_chat.type = 'private'
         self.update.effective_user.id = 102
@@ -45,7 +45,7 @@ class PanelCommandTests(unittest.IsolatedAsyncioTestCase):
         self.reply.assert_not_awaited()
 
     async def test_invalid_url_leaves_previous_configuration_in_place(self):
-        context = SimpleNamespace(args=['http://localhost.example.test', 'test-key'])
+        context = SimpleNamespace(args=['http://localhost.example.test', 'admin', 'test-password'])
         await bot.setpanel_command(self.update, context)
         self.store.set_panel_config.assert_not_called()
         self.assertIs(bot.PANEL, self.old_panel)
@@ -54,27 +54,42 @@ class PanelCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('تنظیم پنل ناموفق بود', self.update.effective_chat.send_message.await_args.args[0])
 
     async def test_active_scan_keeps_its_panel_connection(self):
-        context = SimpleNamespace(args=['https://new.example.test', 'test-key'])
+        context = SimpleNamespace(args=['https://new.example.test', 'admin', 'test-password'])
         async with self.monitor.lock:
             await bot.setpanel_command(self.update, context)
         self.store.set_panel_config.assert_not_called()
         self.old_panel.close.assert_not_awaited()
 
     async def test_valid_settings_are_applied_and_close_the_old_client(self):
-        new_panel = AsyncMock()
-        context = SimpleNamespace(args=['https://new.example.test/', 'test-key'])
-        with patch.object(bot, 'PasarGuard', return_value=new_panel):
+        new_panel = AsyncMock(base_url='https://new.example.test')
+        context = SimpleNamespace(args=['https://new.example.test/dashboard/', 'admin', 'a', 'password'])
+        self.update.effective_message.text = '/setpanel@PGIPGuard https://new.example.test/dashboard/ admin a  password'
+        with patch.object(bot, 'PasarGuard', return_value=new_panel) as client:
             await bot.setpanel_command(self.update, context)
-        self.store.set_panel_config.assert_called_once_with('https://new.example.test', 'test-key')
+        client.assert_called_once_with('https://new.example.test/dashboard/', username='admin', password='a  password')
+        new_panel.authenticate.assert_awaited_once()
+        self.store.set_panel_config.assert_called_once_with('https://new.example.test', 'admin', 'a  password')
         self.assertIs(bot.PANEL, new_panel)
         self.assertIs(bot.MONITOR.panel, new_panel)
         self.old_panel.close.assert_awaited_once()
 
-    async def test_panel_command_never_echoes_the_api_key(self):
-        self.store.panel_config.return_value = ('https://new.example.test/?key=legacy-key', 'short')
+    async def test_invalid_login_keeps_the_previous_connection_and_redacts_credentials(self):
+        new_panel = AsyncMock()
+        new_panel.authenticate.side_effect = PanelHTTPError('POST', '/api/admin/token', 401)
+        with patch.object(bot, 'PasarGuard', return_value=new_panel), self.assertLogs('pg_guard', 'ERROR') as logs:
+            await bot.setpanel_command(self.update, SimpleNamespace(args=['https://new.example.test', 'admin', 'private!!']))
+        self.store.set_panel_config.assert_not_called()
+        self.assertIs(bot.PANEL, self.old_panel)
+        new_panel.close.assert_awaited_once()
+        output = self.update.effective_chat.send_message.await_args.args[0]
+        self.assertIn('ورود مدیر به پنل', output)
+        self.assertNotIn('private!!', output + '\n'.join(logs.output))
+
+    async def test_panel_command_never_echoes_credentials(self):
+        self.store.panel_config.return_value = ('https://new.example.test/?key=legacy-key', 'user-secret', 'password-secret', 'key-secret')
         await bot.panel_command(self.update, None)
-        self.assertNotIn('short', self.reply.await_args.args[0])
-        self.assertNotIn('legacy-key', self.reply.await_args.args[0])
+        for secret in ('user-secret', 'password-secret', 'key-secret', 'legacy-key'):
+            self.assertNotIn(secret, self.reply.await_args.args[0])
 
 
 class DashboardTests(unittest.IsolatedAsyncioTestCase):
@@ -380,7 +395,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
     async def test_help_preserves_the_dynamic_sponsor_only_on_the_landing_page(self):
         link = 'https://example.test/?a=1&b=2'
         self.sponsor_settings.return_value = ('Copy <&>', link)
-        self.store.set_panel_config('https://private-panel.example.test', 'private-key')
+        self.store.set_panel_config('https://private-panel.example.test', 'private-admin', 'private-password')
         await bot.run_command(self.update, self.context, handler=bot.help_command)
         landing = self.send.await_args.args[0]
         suffix = '\n\n➖➖➖ <b>SPONSOR</b> ➖➖➖\n<a href="https://example.test/?a=1&amp;b=2">Copy &lt;&amp;&gt;</a>'
@@ -389,8 +404,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.sponsor_settings.reset_mock()
         await self.press(markup.inline_keyboard[2][0].callback_data)
         category = self.query.edit_message_text.await_args.args[0]
-        self.assertIn('<code>/setpanel url key</code>', category)
-        for private in ('SPONSOR', 'Copy', 'private-panel.example.test', 'private-key'):
+        self.assertIn('<code>/setpanel url username password</code>', category)
+        for private in ('SPONSOR', 'Copy', 'private-panel.example.test', 'private-admin', 'private-password'):
             self.assertNotIn(private, category)
         self.sponsor_settings.assert_not_awaited()
         await self.press(self.help_button('guide'))
@@ -684,11 +699,11 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.report.return_value = diagnostic
         self.report.side_effect = None
         with self.assertLogs('pg_guard', 'ERROR'):
-            user_input = await self.type_message('http://panel.example.test private-key')
+            user_input = await self.type_message('http://panel.example.test admin private-password')
         text = self.report.await_args.args[0]
         for field in ('دلیل خطا', 'مرحله', 'زمان', 'راهکار پیشنهادی'):
             self.assertIn(field, text)
-        self.assertNotIn('private-key', text)
+        self.assertNotIn('private-password', text)
         self.assertIsNone(self.report.await_args.kwargs.get('reply_markup'))
         self.assertEqual(session.pending, 'setpanel')
         self.assertIsNot(session.message, diagnostic)

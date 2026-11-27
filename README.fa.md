@@ -1,6 +1,6 @@
 <div lang="fa" dir="rtl">
 
-# راهنمای PGIPGuard — نسخهٔ 3.12.0
+# راهنمای PGIPGuard — نسخهٔ 3.13.0
 
 <span dir="ltr">[English](README.en.md)</span> · [مجوز MIT](LICENSE) · [تغییرات نسخه‌ها](CHANGELOG.fa.md)
 
@@ -25,15 +25,15 @@ installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/m
 ## اتصال پنل و اولین بررسی
 
 - پیش از اتصال، گزارش IP کاربران را در تنظیمات Core هر نود Xray فعال کنید. کلید <span dir="ltr">`statsUserOnline`</span> باید در <span dir="ltr">`policy.levels.0`</span> برابر <span dir="ltr">`true`</span> باشد. تغییر را با تنظیمات موجود ادغام و Core را راه‌اندازی مجدد کنید. [راهنمای Core پاسارگارد](https://docs.pasarguard.org/en/panel/core/)
-- برای پایش، کلید API پنل باید مجوزهای <span dir="ltr">`users.read`</span> و <span dir="ltr">`nodes.stats`</span> را داشته باشد. برای غیرفعال‌سازی یا فعال‌سازی دوبارهٔ حساب، مجوز <span dir="ltr">`users.update`</span> هم لازم است.
-- با حساب مدیر، فرمان‌های زیر را جداگانه در گفت‌وگوی خصوصی بات بفرستید. آدرس HTTPS و کلید واقعی را در فرمان اتصال جایگزین کنید. بات تنظیمات پنل را در SQLite ذخیره می‌کند.
+- حساب مدیر پنل باید اجازهٔ خواندن کاربران و آمار نودها را داشته باشد. در نسخه‌هایی با دسترسی نقش‌محور، مجوزها <span dir="ltr">`users.read`</span> و <span dir="ltr">`nodes.stats`</span> هستند. تغییر وضعیت کاربران به <span dir="ltr">`users.update`</span> هم نیاز دارد.
+- فرمان‌های زیر را جداگانه در گفت‌وگوی خصوصی بات بفرستید. پس از <span dir="ltr">`/setpanel`</span>، نشانی پایهٔ HTTPS، نام کاربری و رمز عبور مدیر پنل را در یک پیام و به همین ترتیب وارد کنید. بات ورود را بررسی و اطلاعات را در SQLite با دسترسی محدود ذخیره می‌کند.
 
 <div dir="ltr">
 
 ```text
 /start
 /mode dry
-/setpanel https://panel.example.com YOUR_PANEL_API_KEY
+/setpanel
 /check
 ```
 

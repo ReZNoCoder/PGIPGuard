@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import ipaddress
 import json
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -162,16 +163,20 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM strikes")
 
-    def panel_config(self) -> tuple[str, str]:
+    def panel_config(self) -> tuple[str, str, str, str]:
+        keys = ("panel_url", "panel_username", "panel_password", "panel_api_key")
         with self.db() as db:
-            url_row = db.execute("SELECT value FROM settings WHERE key='panel_url'").fetchone()
-            key_row = db.execute("SELECT value FROM settings WHERE key='panel_api_key'").fetchone()
-        return (str(url_row["value"]) if url_row else "", str(key_row["value"]) if key_row else "")
+            values = dict(db.execute("SELECT key,value FROM settings WHERE key IN (?,?,?,?)", keys))
+        return (values.get("panel_url", ""), values.get("panel_username", ""),
+                values.get("panel_password", ""), values.get("panel_api_key", ""))
 
-    def set_panel_config(self, url: str, api_key: str):
+    def set_panel_config(self, url: str, username: str, password: str):
+        Path(self.path).chmod(0o600)
         with self.db() as db:
-            db.execute("INSERT INTO settings(key,value) VALUES('panel_url',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (url,))
-            db.execute("INSERT INTO settings(key,value) VALUES('panel_api_key',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (api_key,))
+            db.executemany("INSERT INTO settings(key,value) VALUES (?,?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           (("panel_url", url), ("panel_username", username), ("panel_password", password)))
+            db.execute("DELETE FROM settings WHERE key='panel_api_key'")
 
     def prune_observations(self, older_than: float):
         """Prevent the SQLite observations table growing without bound."""
@@ -257,12 +262,12 @@ def parse_ips(payload: dict) -> tuple[set[str], int]:
     return ips, reports
 
 
-PANEL_NOT_CONFIGURED = ('تنظیمات پنل وارد نشده است. با /setpanel https://panel.example.com pg_key_xxx '
-                        'آدرس و کلید API را در چت بات وارد کنید.')
+PANEL_NOT_CONFIGURED = ('تنظیمات پنل وارد نشده است. /setpanel را در پیام خصوصی بات بفرستید '
+                        'و نشانی، نام کاربری و رمز عبور مدیر پنل را وارد کنید.')
 
 
 class PasarGuard:
-    def __init__(self, base_url: str, api_key: str, *, transport=None):
+    def __init__(self, base_url: str, api_key: str = "", *, username: str = "", password: str = "", transport=None):
         if any(c.isspace() or ord(c) < 32 or c == '\\' for c in base_url):
             raise PanelConfigError("url")
         try:
@@ -275,11 +280,31 @@ class PasarGuard:
             raise PanelConfigError("url")
         if url.scheme != "https" and not local_http:
             raise PanelConfigError("https")
-        if not api_key or not api_key.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in api_key):
-            raise PanelConfigError("key")
+        if username or password or not api_key:
+            if (not username or not password or any(c.isspace() for c in username)
+                    or any(ord(c) < 32 or ord(c) == 127 for c in username + password)):
+                raise PanelConfigError("credentials")
+            self._credentials = {"username": username, "password": password, "grant_type": "password"}
+            headers = {}
+        else:
+            if not api_key.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in api_key):
+                raise PanelConfigError("key")
+            self._credentials = None
+            headers = {"X-Api-Key": api_key}
+        # The UI and the API may sit under a reverse-proxy prefix.
+        path = url.path.rstrip("/")
+        for suffix in ("/dashboard", "/api"):
+            if path.endswith(suffix):
+                path = path.removesuffix(suffix)
+                break
+        self.base_url = str(url.copy_with(path=path)).rstrip("/")
+        self._token: str | None = None
+        self._auth_lock = asyncio.Lock()
+        self._ip_route_lock = asyncio.Lock()
+        self._ip_uses_username: bool | None = None
         self.client = httpx.AsyncClient(
-            base_url=url, timeout=httpx.Timeout(15, connect=5), follow_redirects=False,
-            headers={"X-Api-Key": api_key, "Accept": "application/json"},
+            base_url=self.base_url, timeout=httpx.Timeout(15, connect=5), follow_redirects=False,
+            headers={"Accept": "application/json", **headers},
             limits=httpx.Limits(max_connections=12), transport=transport,
         )
 
@@ -289,10 +314,33 @@ class PasarGuard:
     async def get(self, path: str, params=None, retries: int = 0):
         return await self._request("GET", path, params=params, retries=retries)
 
-    async def _request(self, method: str, path: str, *, params=None, json_data=None, retries: int = 2):
+    async def authenticate(self, *, rejected: str | None = None) -> str:
+        async with self._auth_lock:
+            if self._token is None or self._token == rejected:
+                self._token = None
+                data = await self._request("POST", "/api/admin/token", form_data=self._credentials, retries=0)
+                token = data.get("access_token")
+                if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+                    raise PanelResponseError("invalid_access_token")
+                self._token = token
+            return self._token
+
+    async def _request(self, method: str, path: str, *, params=None, json_data=None, form_data=None, retries: int = 2):
+        token = await self.authenticate() if self._credentials and form_data is None else None
+        refreshed = False
+
+        async def request():
+            headers = {"Authorization": f"Bearer {token}"} if token else None
+            return await self.client.request(method, path, params=params, json=json_data,
+                                             data=form_data, headers=headers)
+
         for attempt in range(retries + 1):
             try:
-                response = await self.client.request(method, path, params=params, json=json_data)
+                response = await request()
+                if response.status_code == 401 and token is not None and not refreshed:
+                    refreshed = True
+                    token = await self.authenticate(rejected=token)
+                    response = await request()
                 response.raise_for_status()
                 data = response.json()
                 if not isinstance(data, dict):
@@ -331,8 +379,27 @@ class PasarGuard:
             raise PanelResponseError("duplicate_users")
         return all_users
 
-    async def online_ips(self, uid: int) -> tuple[set[str], int]:
-        data = await self.get(f"/api/node/online_stats/{uid}/ip")
+    async def online_ips(self, uid: int, *, username: str | None = None) -> tuple[set[str], int]:
+        identifier = str(uid)
+        if username is not None:
+            async with self._ip_route_lock:
+                if self._ip_uses_username is None:
+                    try:
+                        info = await self.get("/api/system")
+                    except PanelHTTPError as exc:
+                        # Older versions expose /api/system to all authenticated admins.
+                        if exc.status != 403:
+                            raise
+                        self._ip_uses_username = False
+                    else:
+                        version = info.get("version")
+                        match = re.match(r"v?([0-9]+)\.", version) if isinstance(version, str) else None
+                        if not match or int(match[1]) < 3:
+                            raise PanelResponseError("unknown_panel_version")
+                        self._ip_uses_username = int(match[1]) < 5
+            if self._ip_uses_username:
+                identifier = quote(username, safe="")
+        data = await self.get(f"/api/node/online_stats/{identifier}/ip")
         try:
             return parse_ips(data)
         except ValueError as exc:
@@ -437,7 +504,7 @@ class Monitor:
                 uid = u["id"]
                 if type(uid) is not int or not isinstance(u["username"], str):
                     raise PanelResponseError("invalid_user_list")
-                snapshot = await self.panel.online_ips(uid)
+                snapshot = await self.panel.online_ips(uid, username=u["username"])
                 return (u, snapshot, None, self.clock())
             except Exception as exc:
                 return (u, None, record_failure(log, exc, 'دریافت آدرس‌های IP از نودها'), None)

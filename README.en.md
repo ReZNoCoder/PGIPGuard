@@ -1,4 +1,4 @@
-# PGIPGuard — v3.12.0
+# PGIPGuard — v3.13.0
 
 [راهنمای فارسی](README.fa.md) · [MIT license](LICENSE) · [Changelog (Persian)](CHANGELOG.fa.md)
 
@@ -19,13 +19,13 @@ If you already have the source, run `sudo bash install.sh` from its directory. E
 ## Connect the panel and run a scan
 
 - Enable IP reporting on each Xray node. Set `statsUserOnline` to `true` under `policy.levels.0` in the existing Core configuration, then restart the Core. [PasarGuard Core documentation](https://docs.pasarguard.org/en/panel/core/)
-- Use a PasarGuard API key with `users.read` and `nodes.stats`. Disabling or re-enabling accounts also requires `users.update`.
-- In a private Telegram chat with the bot, send these commands separately from an authorized admin account. Replace the HTTPS URL and API key in `/setpanel`. The bot stores the panel settings in SQLite.
+- The PasarGuard admin account needs access to users and node statistics. On panels with role-based permissions, grant `users.read` and `nodes.stats`. Disabling or re-enabling users also requires `users.update`.
+- In a private Telegram chat with the bot, send these commands separately from an authorized admin account. After `/setpanel`, send the HTTPS base URL, admin username, and password in one message. The bot verifies the login and stores the credentials in a restricted SQLite file.
 
 ```text
 /start
 /mode dry
-/setpanel https://panel.example.com YOUR_PANEL_API_KEY
+/setpanel
 /check
 ```
 

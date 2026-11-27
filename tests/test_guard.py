@@ -2,10 +2,11 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import httpx
 
-from guard import Store, PasarGuard, Monitor, parse_ips, PanelError
+from guard import Store, PasarGuard, Monitor, parse_ips, PanelError, PanelHTTPError
 
 
 class ParseTests(unittest.TestCase):
@@ -25,8 +26,86 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ips({'nodes': {'1': {'ips': {'192.0.2.1': True}}}})
 
+    def test_panel_credentials_replace_legacy_key_without_changing_other_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'state.db')
+            store = Store(path)
+            store.set('limit', 7)
+            with store.db() as db:
+                db.executemany('INSERT INTO settings(key,value) VALUES (?,?)',
+                               [('panel_url', 'https://old.example.test'), ('panel_api_key', 'old-key')])
+            self.assertEqual(store.panel_config(), ('https://old.example.test', '', '', 'old-key'))
+            store.set_panel_config('https://new.example.test', 'admin', 'password')
+            reopened = Store(path)
+            self.assertEqual(reopened.panel_config(), ('https://new.example.test', 'admin', 'password', ''))
+            self.assertEqual(reopened.number('limit'), 7)
+
 
 class PanelClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_password_login_uses_base_url_and_refreshes_a_rejected_token_once(self):
+        login_count = 0
+        auth_headers = []
+
+        async def handler(request):
+            nonlocal login_count
+            self.assertNotIn('X-Api-Key', request.headers)
+            if request.url.path == '/proxy/api/admin/token':
+                self.assertEqual(request.method, 'POST')
+                self.assertNotIn('Authorization', request.headers)
+                self.assertEqual(parse_qs(request.content.decode()), {
+                    'username': ['operator'], 'password': ['a  +&pass'], 'grant_type': ['password'],
+                })
+                login_count += 1
+                return httpx.Response(200, json={'access_token': f'test-token-{login_count}'})
+            self.assertEqual(request.url.path, '/proxy/api/users')
+            auth = request.headers['Authorization']
+            auth_headers.append(auth)
+            if auth == 'Bearer test-token-1':
+                await asyncio.sleep(0)
+                return httpx.Response(401)
+            return httpx.Response(200, json={'users': [], 'total': 0})
+
+        panel = PasarGuard('https://panel.example.test/proxy/dashboard/', username='operator',
+                           password='a  +&pass', transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(panel.close)
+        self.assertEqual(panel.base_url, 'https://panel.example.test/proxy')
+        self.assertEqual(await asyncio.gather(panel.users(), panel.users()), [[], []])
+        self.assertEqual(login_count, 2)
+        self.assertEqual(auth_headers.count('Bearer test-token-2'), 2)
+
+    async def test_version_selects_the_correct_ip_route_even_for_numeric_usernames(self):
+        for version, identifier in [('v3.0.0', '123'), ('4.0.2', '123'), ('5.2.1', '17'), (None, '17')]:
+            with self.subTest(version=version):
+                calls = []
+
+                def handler(request):
+                    calls.append(request.url.path)
+                    if request.url.path == '/api/system':
+                        return httpx.Response(200, json={'version': version}) if version else httpx.Response(403)
+                    self.assertEqual(request.url.path, f'/api/node/online_stats/{identifier}/ip')
+                    return httpx.Response(200, json={'nodes': {'1': {'ips': {'192.0.2.1': 1}}}})
+
+                panel = PasarGuard('https://panel.example.test/api/', 'old-key', transport=httpx.MockTransport(handler))
+                try:
+                    self.assertEqual(await panel.online_ips(17, username='123'), ({'192.0.2.1'}, 1))
+                    self.assertEqual(await panel.online_ips(17, username='123'), ({'192.0.2.1'}, 1))
+                    self.assertEqual(calls.count('/api/system'), 1)
+                finally:
+                    await panel.close()
+
+    async def test_real_missing_user_is_not_retried_using_a_different_identifier(self):
+        def handler(request):
+            if request.url.path == '/api/system':
+                return httpx.Response(200, json={'version': '5.2.1'})
+            self.assertEqual(request.url.path, '/api/node/online_stats/17/ip')
+            return httpx.Response(404, json={'detail': 'User not found'})
+
+        panel = PasarGuard('https://panel.example.test', 'old-key', transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(panel.close)
+        with self.assertRaises(PanelHTTPError) as error:
+            await panel.online_ips(17, username='123')
+        self.assertEqual(error.exception.status, 404)
+
     async def test_plain_http_is_only_allowed_on_loopback(self):
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json={}))
         for url in ('http://localhost:8080', 'http://127.0.0.1:8080', 'http://[::1]:8080'):
@@ -59,6 +138,8 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.supports_id = True
         self.id_access_forbidden = False
         self.fail_ips = False
+        self.panel_version = '5.2.1'
+        self.online_identifier = '17'
         self.last_disable_payload = None
         self.ips = {'1': {'ips': {'192.0.2.1': 1, '192.0.2.2': 1, '192.0.2.3': 2}},
                     '2': {'ips': {'192.0.2.1': 1}}}
@@ -67,11 +148,13 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
 
         def handler(req: httpx.Request) -> httpx.Response:
             uri = req.url.path
+            if uri == '/api/system':
+                return httpx.Response(200, json={'version': self.panel_version})
             if uri == '/api/users':
                 self.calls['users'] += 1
                 off = int(req.url.params.get('offset', 0))
                 return httpx.Response(200, json={'users': self.users_list[off:off+1], 'total': len(self.users_list)})
-            if uri == '/api/node/online_stats/17/ip':
+            if uri == f'/api/node/online_stats/{self.online_identifier}/ip':
                 self.calls['online'] += 1
                 if self.fail_ips:
                     return httpx.Response(503, json={'detail': 'offline'})
@@ -104,6 +187,14 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.pg.close()
         self.temp.cleanup()
+
+    async def test_scan_uses_username_with_a_legacy_panel(self):
+        self.panel_version = '4.0.2'
+        self.online_identifier = 'demo_user'
+        scan = await self.monitor.check()
+        self.assertEqual(scan.sampled, 1)
+        self.assertFalse(scan.errors)
+        self.assertEqual(self.calls['online'], 1)
 
     async def test_new_route_and_old_panel_fallback(self):
         self.store.set('dry_run', 0)

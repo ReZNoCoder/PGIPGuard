@@ -31,6 +31,7 @@ class PanelHTTPError(PanelError):
     def __init__(self, method: str, path: str, status: int, response: httpx.Response | None = None):
         super().__init__(f"PasarGuard {method} {path} HTTP {status}")
         self.status = status
+        self.path = path
         self.detail = ''
         self.node_failure = False
         if response is not None:
@@ -59,6 +60,7 @@ def response_detail(response: httpx.Response) -> tuple[str, bool]:
     if isinstance(detail, str):
         known_detail = {
             401: {
+                'incorrect username or password': 'پنل نام کاربری یا رمز عبور مدیر را نپذیرفت.',
                 'invalid api key': 'پنل کلید API را نامعتبر اعلام کرد.',
                 'api key expired': 'پنل انقضای کلید API را اعلام کرد.',
                 'expired api key': 'پنل انقضای کلید API را اعلام کرد.',
@@ -129,19 +131,24 @@ def diagnose(exc: BaseException, stage: str) -> Failure:
                 'url': 'آدرس پنل معتبر نیست.',
                 'https': 'آدرس پنل از HTTPS استفاده نمی‌کند. HTTP فقط برای تست محلی مجاز است.',
                 'key': 'کلید API خالی است یا نویسهٔ نامعتبر دارد.',
+                'credentials': 'نام کاربری یا رمز عبور مدیر خالی است یا نویسهٔ نامعتبر دارد.',
             }
             return result('configuration', reasons.get(str(cause), 'تنظیمات پنل معتبر نیست.'),
-                          'آدرس HTTPS پنل و کلید API را با /setpanel وارد کنید.')
+                          'نشانی HTTPS و مشخصات ورود مدیر را با /setpanel وارد کنید.')
         if isinstance(cause, PanelHTTPError):
             status = cause.status
             if cause.node_failure:
                 return result('node', 'پنل خطای اتصال یا دسترسی به نود را گزارش کرد.',
                               'وضعیت نود و اتصال آن به پنل را بررسی کنید.', status, cause.detail)
+            if status == 404 and cause.path == '/api/admin/token':
+                return result('not_found', 'مسیر ورود مدیر در نشانی پنل پیدا نشد.',
+                              'با /setpanel نشانی پایهٔ HTTPS را وارد کنید و مسیر /api/admin/token را در پنل یا پراکسی بررسی کنید.',
+                              status, cause.detail)
             known = {
                 401: ('auth', 'پنل اطلاعات احراز هویت را نپذیرفت.',
-                      'معتبر بودن کلید API را در پنل بررسی کنید و در صورت نیاز آن را با /setpanel جایگزین کنید.'),
+                      'نام کاربری، رمز عبور و وضعیت حساب مدیر را بررسی کنید و در صورت نیاز /setpanel را دوباره اجرا کنید.'),
                 403: ('forbidden', 'پنل اجازهٔ انجام این درخواست را نداد.',
-                      'مجوز کلید و دسترسی آن به کاربر یا نود موردنظر را بررسی کنید.'),
+                      'نقش حساب مدیر و دسترسی آن به کاربر یا نود موردنظر را بررسی کنید.'),
                 404: ('not_found', 'پنل مسیر یا منبع درخواستی را پیدا نکرد.',
                       'آدرس پایه، نام کاربر و سازگاری نسخهٔ API پنل را بررسی کنید.'),
                 429: ('rate_limit', 'سقف تعداد درخواست‌های API رد شد.',
@@ -204,6 +211,8 @@ def diagnose(exc: BaseException, stage: str) -> Failure:
         if isinstance(cause, (PanelResponseError, httpx.DecodingError)):
             reasons = {
                 'invalid_json': 'بدنهٔ پاسخ پنل JSON معتبر نبود.',
+                'invalid_access_token': 'پاسخ ورود مدیر توکن دسترسی معتبر نداشت.',
+                'unknown_panel_version': 'پاسخ پنل نسخهٔ سازگار برای انتخاب مسیر دریافت IP را مشخص نکرد.',
                 'non_object': 'پنل به‌جای شیء JSON، داده‌ای با ساختار دیگر برگرداند.',
                 'invalid_user_list': 'ساختار فهرست یا شناسهٔ کاربران در پاسخ پنل معتبر نبود.',
                 'invalid_pagination': 'تعداد کاربران در صفحهٔ پاسخ با اندازهٔ درخواستی سازگار نبود.',

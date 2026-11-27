@@ -56,29 +56,19 @@ SCAN_BUSY = ('<b>⏳ بررسی در حال انجام است</b>\n\n'
              'در حال حاضر بررسی دیگری در حال اجراست. لطفاً تا پایان آن منتظر بمانید.')
 
 
-def resolve_panel_config() -> tuple[str, str]:
-    """Panel values only come from /setpanel; .env keys remain as a legacy fallback."""
+def build_panel() -> PasarGuard | None:
     assert STORE
-    url, api_key = STORE.panel_config()
-    if not url:
-        url = os.environ.get('PG_BASE_URL', '')
-    if not api_key:
-        api_key = os.environ.get('PG_API_KEY', '')
-    if 'REPLACE' in api_key.upper() or 'example.com' in url.lower():
-        log.warning('Ignoring placeholder panel values; configure them with /setpanel')
+    url, username, password, api_key = STORE.panel_config()
+    if not (username or password):
+        # Keep existing installations connected until credentials are replaced through /setpanel.
+        url = url or os.environ.get('PG_BASE_URL', '')
+        api_key = api_key or os.environ.get('PG_API_KEY', '')
         if 'REPLACE' in api_key.upper():
             api_key = ''
-        if 'example.com' in url.lower():
-            url = ''
-    return (url, api_key)
-
-
-def build_panel() -> PasarGuard | None:
-    url, api_key = resolve_panel_config()
-    if not url or not api_key:
+    if not url or 'example.com' in url.lower() or not (username or password or api_key):
         return None
     try:
-        return PasarGuard(url, api_key)
+        return PasarGuard(url, api_key, username=username, password=password)
     except ValueError as exc:
         record_failure(log, exc, 'خواندن تنظیمات پنل هنگام راه‌اندازی')
         return None
@@ -528,8 +518,8 @@ HELP_CATEGORIES = {
     'panel': ('💻 منابع و تنظیمات پنل', '💻 منابع و پنل', (
         ('/resources', f'نمایش مصرف فعلی و بیشینهٔ {ltr("RAM")}، زمان روشن بودن و، در صورت وجود داده، '
                        f'آمار مدت، {ltr("CPU")} و {ltr("RAM")} آخرین بررسی و میانگین بررسی‌های اخیر.'),
-        ('/panel', f'نمایش آدرس پنل و وضعیت تنظیم کلید {ltr("API")}. مقدار کلید پوشانده می‌شود.'),
-        ('/setpanel url key', f'ذخیرهٔ نشانی و کلید {ltr("API")} پنل پاسارگارد در دیتابیس بات. '
+        ('/panel', 'نمایش آدرس پنل و روش اتصال.'),
+        ('/setpanel url username password', 'بررسی ورود مدیر و ذخیرهٔ تنظیمات اتصال در دیتابیس بات. '
                               f'از نشانی {ltr("HTTPS")} استفاده کنید؛ {ltr("HTTP")} فقط برای تست محلی مجاز است.'),
     )),
     'tips': ('💡 نکات مهم و کاربردی', '💡 نکات کاربردی', ()),
@@ -606,7 +596,7 @@ INPUT_PROMPTS = {
     'unoverride': 'نام کاربر را برای حذف سقف اختصاصی بفرستید.',
     'user': 'نام کاربر مورد بررسی را بفرستید.',
     'enable': 'نام کاربری را که بات غیرفعال کرده است بفرستید.',
-    'setpanel': 'نشانی HTTPS و کلید API پنل را با فاصله بفرستید.',
+    'setpanel': 'نشانی HTTPS، نام کاربری و رمز عبور مدیر پنل را به‌ترتیب با فاصله بفرستید.',
 }
 
 
@@ -1018,7 +1008,7 @@ async def one_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if type(uid) is not int:
             raise PanelResponseError('invalid_user_list')
         stage = 'دریافت آدرس‌های IP کاربر از نودها'
-        ips, nodes = await PANEL.online_ips(uid)
+        ips, nodes = await PANEL.online_ips(uid, username=name)
         stage = 'خواندن تنظیمات و تاریخچهٔ کاربر از دیتابیس'
         limit = STORE.limits().get(name, STORE.number('limit'))
         window = STORE.number('window')
@@ -1045,36 +1035,56 @@ async def blocks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     assert STORE
-    url, api_key = STORE.panel_config()
+    url, username, password, api_key = STORE.panel_config()
     try:
         address = urlsplit(url)
         if address.username is not None or address.query or address.fragment:
             url = '(آدرس نیاز به تنظیم دوباره دارد)'
     except ValueError:
         url = '(آدرس نامعتبر)'
-    masked_key = '••••••••' if api_key else '(تنظیم نشده)'
-    await respond(update, f'آدرس پنل: {url or "(تنظیم نشده)"}\nکلید API: {masked_key}')
+    if username and password:
+        auth = 'نام کاربری و رمز عبور مدیر'
+    elif api_key:
+        auth = 'کلید API قدیمی. برای تغییر اتصال، /setpanel را بفرستید.'
+    else:
+        auth = 'تنظیم نشده'
+    await respond(update, f'آدرس پنل: {url or "(تنظیم نشده)"}\nروش اتصال: {auth}')
 
 
 async def setpanel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update): return
     global PANEL, MONITOR
-    if len(context.args) != 2:
-        await ask_input(update, 'setpanel', invalid=bool(context.args))
+    args = context.args
+    text = getattr(update.effective_message, 'text', '') or ''
+    command = text.split(maxsplit=1)
+    if command and command[0].partition('@')[0] == '/setpanel':
+        args = command[1].split(maxsplit=2) if len(command) > 1 else []
+    if len(args) != 3:
+        await ask_input(update, 'setpanel', invalid=bool(args))
         return
-    if MONITOR and MONITOR.lock.locked():
+    monitor = MONITOR
+    if monitor and monitor.lock.locked():
         await respond(update, 'بررسی در حال اجراست؛ بعد از پایان دوباره تلاش کنید.')
         return
-    url, api_key = context.args
-    url = url.rstrip('/')
+    url, username, password = args
     try:
-        panel = PasarGuard(url, api_key)
+        panel = PasarGuard(url, username=username, password=password)
     except ValueError as exc:
-        await operation_error(update, exc, 'تنظیم پنل ناموفق بود', 'اعتبارسنجی نشانی و کلید پنل', retry='setpanel')
+        await operation_error(update, exc, 'تنظیم پنل ناموفق بود', 'اعتبارسنجی نشانی و مشخصات ورود', retry='setpanel')
         return
     try:
-        STORE.set_panel_config(url, api_key)
-    except sqlite3.Error as exc:
+        await panel.authenticate()
+    except Exception as exc:
+        await panel.close()
+        await operation_error(update, exc, 'تنظیم پنل ناموفق بود', 'ورود مدیر به پنل', retry='setpanel')
+        return
+    if MONITOR is not monitor or (monitor and monitor.lock.locked()):
+        await panel.close()
+        await respond(update, 'اسکن یا تغییر تنظیمات پنل در جریان است. دوباره تلاش کنید.')
+        return
+    try:
+        STORE.set_panel_config(panel.base_url, username, password)
+    except (sqlite3.Error, OSError) as exc:
         await operation_error(update, exc, 'تنظیم پنل ناموفق بود', 'ذخیرهٔ تنظیمات پنل در دیتابیس', retry='setpanel')
         await panel.close()
         return
@@ -1086,7 +1096,7 @@ async def setpanel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     PANEL, MONITOR = panel, Monitor(panel, STORE, notifier)
     if previous is not None:
         await previous.close()
-    await respond(update, 'تنظیمات پنل ذخیره شد. برای بررسی اتصال، /check را بفرستید.')
+    await respond(update, 'ورود به پنل تأیید و تنظیمات ذخیره شد. برای بررسی کاربران، /check را بفرستید.')
 
 
 async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1258,9 +1268,9 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update) or not update.effective_message:
         return
     pending = dashboard_session(update).pending
-    text = (update.effective_message.text or '').strip()
-    if pending and text and not text.startswith('/'):
-        context.args = text.split()
+    text = update.effective_message.text or ''
+    if pending and text.strip() and not text.lstrip().startswith('/'):
+        context.args = text.split(maxsplit=2) if pending == 'setpanel' else text.split()
         await run_command(update, context, handler=COMMANDS[pending])
         return
 

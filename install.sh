@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 # Keep this release tag in sync with VERSION.
-RELEASE_TAG="v3.12.0"
+RELEASE_TAG="v3.13.0"
 GITHUB_REPO="ReZNoCoder/PGIPGuard"
 APP_DIR="/root/pasarguard-ip-guard"
 UNIT_NAME="pasarguard-ip-guard.service"
@@ -34,8 +34,8 @@ Usage: sudo bash install.sh [options]
   -y, --yes            fully automatic, no questions
   -h, --help           show this help
 
-Panel URL and API key are NEVER asked here. After installation open a private
-chat with the bot and send: /setpanel https://panel.example.com pg_key_xxx
+Panel credentials are collected in a private chat with the bot. After
+installation send /setpanel and follow the prompt.
 The installer only writes TELEGRAM_BOT_TOKEN, TELEGRAM_ADMIN_IDS and GUARD_DB.
 
 Full example:
@@ -55,7 +55,7 @@ while [ $# -gt 0 ]; do
     --operator)     [ $# -ge 2 ] || die "$1 requires a value"; OPERATOR="$2"; shift 2;;
     --management-only) MANAGEMENT_ONLY=1; shift;;
     --repo)         [ $# -ge 2 ] || die "$1 requires a value"; GITHUB_REPO="$2"; shift 2;;
-    -u|--panel-url|-k|--panel-key) die "$1 is not accepted: panel URL and API key are collected inside the bot with /setpanel";;
+    -u|--panel-url|-k|--panel-key) die "$1 is not accepted: use /setpanel in the bot to configure the panel";;
     -y|--yes)       ASSUME_YES=1; shift;;
     -h|--help)      usage; exit 0;;
     *) usage >&2; die "unknown option: $1";;
@@ -264,9 +264,9 @@ if inter; then
 fi
 
 echo
-echo "==> Panel URL and API key are not collected during installation."
+echo "==> Configure the panel in a private chat with the bot."
 echo "==> After the bot is running, send this in a private chat with the bot:"
-echo "      /setpanel https://panel.example.com pg_key_xxx"
+echo "      /setpanel"
 if [ -n "$(get_env PG_BASE_URL)" ] || [ -n "$(get_env PG_API_KEY)" ]; then
   echo "==> Note: this .env has legacy PG_BASE_URL/PG_API_KEY values from an older version."
   echo "==> The installer never changes them; the bot prefers /setpanel values from its database."
