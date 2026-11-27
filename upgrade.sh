@@ -3,7 +3,9 @@
 set -Eeuo pipefail
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 TARGET_DIR="${1:-/root/pasarguard-ip-guard}"
+EXPECTED_VERSION="${2:-}"
 SERVICE="pasarguard-ip-guard"
+CLI_PATH="/usr/local/bin/PGIPGuard"
 TARGET_DIR="$(realpath -m -- "$TARGET_DIR")"
 if [ "$SOURCE_DIR" = "$TARGET_DIR" ]; then
   echo "ERROR: Extract upgrade archive to a different directory from the existing installation." >&2
@@ -23,6 +25,18 @@ if [ ! -x "$TARGET_DIR/.venv/bin/python" ]; then
 fi
 if ! systemctl cat "$SERVICE" >/dev/null 2>&1; then
   echo "ERROR: systemd service $SERVICE not found; manual deployment required." >&2
+  exit 1
+fi
+service_dir="$(systemctl show "$SERVICE" -p WorkingDirectory --value)"
+if [ -n "$service_dir" ] && [ "$(realpath -m -- "$service_dir")" != "$TARGET_DIR" ]; then
+  echo "ERROR: The service uses $service_dir, not $TARGET_DIR." >&2
+  exit 1
+fi
+command -v flock >/dev/null 2>&1 || { echo "ERROR: flock is required for upgrades." >&2; exit 1; }
+exec 9>/run/pgipguard-upgrade.lock
+flock -n 9 || { echo "ERROR: An upgrade is already in progress." >&2; exit 1; }
+if [ -n "$EXPECTED_VERSION" ] && { [ ! -r "$TARGET_DIR/VERSION" ] || [ "$(<"$TARGET_DIR/VERSION")" != "$EXPECTED_VERSION" ]; }; then
+  echo "ERROR: The installed version changed while checking for updates. Check again." >&2
   exit 1
 fi
 cd "$SOURCE_DIR"
@@ -86,6 +100,10 @@ done
 systemctl restart "$SERVICE"
 sleep 3
 systemctl is-active --quiet "$SERVICE"
+if [ -f "$CLI_PATH" ]; then
+  # Refresh the global console without replacing its existing operator permissions.
+  bash "$SOURCE_DIR/install.sh" --management-only --dir "$TARGET_DIR" --operator root
+fi
 trap - EXIT INT TERM
 printf '\nUpgrade complete. Backup: %s\n' "$BACKUP"
 printf 'Check /status, /user TEST_USER and /check before /mode live.\n'

@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 # Keep this release tag in sync with VERSION.
-RELEASE_TAG="v3.8.0"
+RELEASE_TAG="v3.9.0"
 GITHUB_REPO="ReZNoCoder/PGIPGuard"
 APP_DIR="/root/pasarguard-ip-guard"
 UNIT_NAME="pasarguard-ip-guard.service"
@@ -124,7 +124,7 @@ set_env() {
 }
 
 install_management() {
-  local cli_src app_esc
+  local cli_src app_esc cli_tmp
   if [ -f "$SRC_DIR/pgipguard-cli.sh" ]; then
     cli_src="$SRC_DIR/pgipguard-cli.sh"
   elif [ -f "$APP_DIR/pgipguard-cli.sh" ]; then
@@ -136,8 +136,12 @@ install_management() {
   app_esc="${app_esc//\\/\\\\}"
   app_esc="${app_esc//&/\\&}"
   app_esc="${app_esc//|/\\|}"
-  sed "s|^APP_DIR=__APP_DIR__\$|APP_DIR=$app_esc|" "$cli_src" > "$CLI_PATH"
-  chmod 755 "$CLI_PATH"
+  cli_tmp="$(mktemp "$CLI_PATH.XXXXXXXX")"
+  if ! sed "s|^APP_DIR=__APP_DIR__\$|APP_DIR=$app_esc|" "$cli_src" > "$cli_tmp" ||
+     ! chmod 755 "$cli_tmp" || ! mv -fT -- "$cli_tmp" "$CLI_PATH"; then
+    rm -f -- "$cli_tmp"
+    die "could not install $CLI_PATH"
+  fi
   info "installed the PGIPGuard command at $CLI_PATH"
 
   if [ -n "$OPERATOR" ] && [ "$OPERATOR" != root ]; then

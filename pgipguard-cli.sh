@@ -9,6 +9,7 @@ ENV_FILE="$APP_DIR/.env"
 CLI_PATH="/usr/local/bin/PGIPGuard"
 SUDOERS_FILE="/etc/sudoers.d/pgipguard-service"
 SYSTEMCTL_PATH="/usr/bin/systemctl"
+UPDATE_URL="https://github.com/ReZNoCoder/PGIPGuard/archive/refs/heads/main.tar.gz"
 
 if [ "$EUID" -eq 0 ] && [ ! -f "$ENV_FILE" ]; then
   echo "Config file not found: $ENV_FILE" >&2
@@ -163,6 +164,68 @@ show_version() {
   echo "bot.py modified  : $(stat -c %y "$APP_DIR/bot.py" 2>/dev/null | cut -d. -f1 || echo '?')"
 }
 
+do_update() (
+  local installed available workdir answer
+  local version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+  if [ ! -r "$APP_DIR/VERSION" ]; then
+    echo "Cannot read the installed version." >&2
+    exit 1
+  fi
+  installed="$(<"$APP_DIR/VERSION")"
+  if ! [[ "$installed" =~ $version_pattern ]]; then
+    echo "Installed VERSION is invalid." >&2
+    exit 1
+  fi
+  workdir="$(mktemp -d /tmp/pgipguard-update.XXXXXXXX)" || exit 1
+  trap 'rm -rf -- "$workdir"' EXIT
+  echo "Checking ReZNoCoder/PGIPGuard (main) for updates..."
+  if ! curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 --retry 2 \
+      "$UPDATE_URL" -o "$workdir/source.tar.gz"; then
+    echo "Could not download the update. Check network access to GitHub." >&2
+    exit 1
+  fi
+  if ! tar -xzf "$workdir/source.tar.gz" --strip-components=1 --no-same-owner --no-same-permissions -C "$workdir"; then
+    echo "Could not extract the update archive." >&2
+    exit 1
+  fi
+  if [ ! -f "$workdir/VERSION" ] || [ ! -f "$workdir/upgrade.sh" ]; then
+    echo "The update archive does not contain VERSION or upgrade.sh." >&2
+    exit 1
+  fi
+  available="$(<"$workdir/VERSION")"
+  if ! [[ "$available" =~ $version_pattern ]]; then
+    echo "GitHub VERSION is invalid." >&2
+    exit 1
+  fi
+  if [ "$installed" = "$available" ]; then
+    echo "Already up to date ($installed)."
+    exit 0
+  fi
+  if [ "$(printf '%s\n' "$installed" "$available" | sort -V | sed -n '1p')" != "$installed" ]; then
+    echo "Installed version $installed is newer than GitHub version $available. No downgrade performed."
+    exit 0
+  fi
+  echo "Update available: $installed -> $available"
+  echo "The update runs tests, takes a backup, and restarts the service."
+  echo "Set /mode dry in Telegram before continuing."
+  read -r -p "Install this update? [y/N] " answer </dev/tty || exit 0
+  if ! [[ "$answer" =~ ^[yY]$ ]]; then
+    echo "Update cancelled."
+    exit 0
+  fi
+  bash "$workdir/upgrade.sh" "$APP_DIR" "$installed"
+)
+
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -eq 1 ] && [ "$1" = --update ]; then
+    require_root || exit 1
+    do_update
+    exit
+  fi
+  echo "Usage: PGIPGuard [--update]" >&2
+  exit 1
+fi
+
 # ---------- menu ----------
 while true; do
   echo
@@ -181,6 +244,7 @@ while true; do
   echo "  9) Change admin Telegram IDs"
   echo " 10) Show version"
   echo " 11) Uninstall completely"
+  echo " 12) Update bot from GitHub (main)"
   echo "  0) Exit"
   echo "+==================================================+"
   echo "  Panel URL and API key are changed ONLY inside the bot: /setpanel https://panel.example.com pg_key_xxx"
@@ -197,6 +261,13 @@ while true; do
     9) if require_root; then change_admins; fi;;
     10) show_version;;
     11) if require_root; then do_uninstall; exit 0; fi;;
+    12)
+      if [ "$EUID" -eq 0 ]; then
+        do_update || echo "Update failed. See the output above." >&2
+      else
+        sudo -- "$CLI_PATH" --update || echo "Update failed or could not obtain sudo access." >&2
+      fi
+      ;;
     0|q|Q) exit 0;;
     *) echo "Invalid choice."; sleep 1;;
   esac
