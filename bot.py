@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from html import escape
 from pathlib import Path
+from secrets import token_hex
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -145,6 +146,7 @@ class DashboardSession:
     revision: int = 0
     scan_revision: int | None = None
     pending: str | None = None
+    help_actions: frozenset[str] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -158,6 +160,7 @@ class Interaction:
 
 _dashboards: dict[tuple[int, int], DashboardSession] = {}
 _interaction: ContextVar[Interaction | None] = ContextVar('dashboard_interaction', default=None)
+MANAGEMENT_PREFIX = 'pg:'
 
 
 def dashboard_session(update: Update) -> DashboardSession:
@@ -169,10 +172,7 @@ def dashboard_session(update: Update) -> DashboardSession:
 
 def begin_interaction(update: Update, session: DashboardSession) -> Interaction:
     session.revision += 1
-    query = getattr(update, 'callback_query', None)
-    if query and session.message is None:
-        session.message = update.effective_message
-    return Interaction(update, session, session.revision, editing=bool(query))
+    return Interaction(update, session, session.revision, editing=bool(update.callback_query))
 
 
 def current_interaction(update: Update) -> Interaction:
@@ -182,7 +182,7 @@ def current_interaction(update: Update) -> Interaction:
     return begin_interaction(update, dashboard_session(update))
 
 
-async def delete_old_message(message, chat_id: int, replacement_id: int):
+async def delete_old_message(message, chat_id: int, replacement_id: int | None):
     message_id = getattr(message, 'message_id', None)
     if (type(message_id) is not int or message_id == replacement_id
             or getattr(message, 'chat_id', None) != chat_id or isinstance(message, InaccessibleMessage)):
@@ -196,7 +196,32 @@ async def delete_old_message(message, chat_id: int, replacement_id: int):
         record_failure(log, exc, 'پاک‌سازی پیام قبلی تلگرام')
 
 
-async def respond(update: Update, text: str, *, pending: str | None = None, **kwargs) -> bool:
+async def delete_admin_input(update: Update, replacement_id: int | None = None):
+    source = update.effective_message
+    sender = getattr(source, 'from_user', None)
+    if (not update.callback_query and sender is not None and not sender.is_bot
+            and sender.id == update.effective_user.id):
+        await delete_old_message(source, update.effective_chat.id, replacement_id)
+
+
+def management_button(text: str, *, callback_data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=MANAGEMENT_PREFIX + callback_data)
+
+
+def management_actions(markup) -> frozenset[str]:
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return frozenset()
+    return frozenset(button.callback_data for row in markup.inline_keyboard for button in row
+                     if isinstance(button.callback_data, str) and button.callback_data.startswith(MANAGEMENT_PREFIX))
+
+
+def help_actions(markup) -> frozenset[str]:
+    return frozenset(action for action in management_actions(markup)
+                     if action.startswith(MANAGEMENT_PREFIX + 'help:'))
+
+
+async def respond(update: Update, text: str, *, pending: str | None = None, replace: bool = False,
+                  cleanup_input: bool = True, **kwargs) -> bool:
     if not authorized(update) or not update.effective_message:
         return False
     view = current_interaction(update)
@@ -210,9 +235,10 @@ async def respond(update: Update, text: str, *, pending: str | None = None, **kw
         chat_id = update.effective_chat.id
         if kwargs.get('reply_markup') is None:
             kwargs['reply_markup'] = menu()
+        actions = help_actions(kwargs['reply_markup'])
         if kwargs.get('parse_mode') is None:
             text = text[:3900]
-        if view.editing and previous is not None and not isinstance(previous, InaccessibleMessage):
+        if not replace and view.editing and previous is not None and not isinstance(previous, InaccessibleMessage):
             try:
                 if query and previous.message_id == source.message_id:
                     await query.edit_message_text(text, **kwargs)
@@ -221,7 +247,7 @@ async def respond(update: Update, text: str, *, pending: str | None = None, **kw
             except BadRequest as exc:
                 reason = str(exc).lower()
                 if 'message is not modified' in reason:
-                    session.pending = pending
+                    session.pending, session.help_actions = pending, actions
                     return False
                 if not any(part in reason for part in (
                         "message can't be edited", 'message can not be edited', 'message cannot be edited',
@@ -231,7 +257,7 @@ async def respond(update: Update, text: str, *, pending: str | None = None, **kw
                 record_failure(log, exc, 'ویرایش پیام مدیریت تلگرام')
                 return False
             else:
-                session.pending = pending
+                session.pending, session.help_actions = pending, actions
                 return True
         if view.revision != session.revision:
             return False
@@ -249,10 +275,10 @@ async def respond(update: Update, text: str, *, pending: str | None = None, **kw
         if type(sent_id) is not int or getattr(sent, 'chat_id', None) != chat_id:
             log.warning('Telegram did not confirm delivery of the replacement management message')
             return False
-        session.message, session.pending = sent, pending
+        session.message, session.pending, session.help_actions = sent, pending, actions
         await delete_old_message(previous, chat_id, sent_id)
-        if not query and not view.editing:
-            await delete_old_message(source, chat_id, sent_id)
+        if cleanup_input:
+            await delete_admin_input(update, sent_id)
         view.editing = True
         return True
 
@@ -345,7 +371,7 @@ def ltr(text: str) -> str:
 
 def menu():
     assert STORE
-    button = InlineKeyboardButton
+    button = management_button
 
     def choices(key, options, label):
         selected = STORE.number(key)
@@ -434,7 +460,7 @@ def current_status() -> str:
     return '\n\n━━━━━━━━━━━━━━\n\n'.join(sections)
 
 
-async def show_dashboard(update: Update, *, notice: str = '', sponsor: bool = True):
+async def show_dashboard(update: Update, *, notice: str = '', sponsor: bool = True, replace: bool = False):
     message = update.effective_message
     if message is None:
         return
@@ -449,39 +475,106 @@ async def show_dashboard(update: Update, *, notice: str = '', sponsor: bool = Tr
     if sponsor and not notice:
         await send_sponsored(update, body, buttons=buttons, html=html_body)
     else:
-        await respond(update, html_body, reply_markup=buttons, parse_mode=ParseMode.HTML)
+        await respond(update, html_body, reply_markup=buttons, parse_mode=ParseMode.HTML, replace=replace)
 
 
-HELP = '''دستورات مدیریت (فقط در پیام خصوصی ادمین):
-فرمان‌های نیازمند ورودی را می‌توانید بدون آرگومان بفرستید. برای لغو: /cancel
+HELP_TITLE = '⚙️ راهنمای تنظیمات'
+HELP_SEPARATOR = '━━━━━━━━━━━━━━'
+HELP_INTERVAL = (
+    '/interval 60',
+    f'فاصلهٔ بررسی و بازهٔ جمع‌آوری {ltr("IP")} را هم‌زمان روی ۶۰ ثانیه تنظیم می‌کند (۳۰ تا ۳۶۰۰ ثانیه). '
+    'در نصب تازه هر دو ۱۲۰ ثانیه‌اند.',
+)
+HELP_WINDOW = (
+    '/window 120',
+    f'بازهٔ جمع‌آوری {ltr("IP")} را مستقل تنظیم می‌کند (۳۰ تا ۳۶۰۰ ثانیه). '
+    f'با اجرای دوبارهٔ {ltr("/interval")}، بازه و فاصلهٔ بررسی دوباره برابر می‌شوند.',
+)
+HELP_CATEGORIES = {
+    'status': ('📊 وضعیت و بررسی', '📊 وضعیت و بررسی', (
+        ('/status', 'نمایش وضعیت فعلی بات و آخرین نتیجهٔ بررسی.'),
+        ('/details', 'نمایش همان داشبورد وضعیت و جزئیات آخرین بررسی.'),
+        ('/ping', 'بررسی پاسخ‌گویی بات بدون ارسال درخواست به پنل.'),
+        ('/check', 'اجرای فوری بررسی کاربران. در گزارش موفق، آمار مصرف منابع هم نمایش داده می‌شود.'),
+        ('/start', 'باز کردن داشبورد مدیریت و دکمه‌های اصلی.'),
+        ('/help', 'باز کردن راهنمای تنظیمات در پیام خصوصی مدیر.'),
+    )),
+    'ip': ('🛡 تنظیمات محدودیت IP', '🛡 محدودیت IP', (
+        ('/limit 2', f'تعیین سقف پیش‌فرض {ltr("IP")} یکتا (۱ تا ۲۰). پیش‌فرض نصب تازه ۲ است.'),
+        HELP_INTERVAL,
+        HELP_WINDOW,
+        ('/consecutive 2', 'تعیین تعداد بررسی‌های متوالی دارای تخلف پیش از قطع کاربر (۱ تا ۵). پیش‌فرض ۲ است.'),
+        ('/mode dry', 'حالت آزمایشی پیش‌فرض؛ تخلف‌ها گزارش می‌شوند و بات کاربری را خودکار قطع نمی‌کند.'),
+        ('/mode live', 'فعال‌سازی قطع خودکار به تصمیم مدیر. هنگام خروج از حالت آزمایشی، '
+                       'شمارندهٔ تخلف‌ها از ابتدا شروع می‌شود. ابتدا روی یک حساب آزمایشی بررسی کنید.'),
+    )),
+    'users': ('👥 مدیریت کاربران', '👥 مدیریت کاربران', (
+        ('/override username 3', f'تعیین سقف اختصاصی {ltr("IP")} یکتا برای کاربر (۱ تا ۲۰).'),
+        ('/unoverride username', 'حذف سقف اختصاصی کاربر.'),
+        ('/exempt username', f'مستثنا کردن کاربر از محدودیت {ltr("IP")}.'),
+        ('/unexempt username', 'حذف کاربر از فهرست استثناها.'),
+        ('/exceptions', 'نمایش استثناها و سقف‌های اختصاصی.'),
+        ('/user username', f'نمایش تعداد {ltr("IP")}های فعلی گزارش‌شده از نودها و تعداد و فهرست '
+                           f'{ltr("IP")}های ثبت‌شده در بازهٔ جمع‌آوری.'),
+        ('/blocks', 'نمایش فهرست کاربرانی که بات غیرفعال کرده است.'),
+        ('/enable username', 'فعال‌سازی مجدد فقط کاربری که بات غیرفعال کرده است.'),
+    )),
+    'automatic': ('🔄 مدیریت بررسی خودکار', '🔄 بررسی خودکار', (
+        ('/pause', 'توقف بررسی‌های زمان‌بندی‌شده. بررسی دستی همچنان در دسترس است.'),
+        ('/resume', 'فعال‌سازی مجدد بررسی‌های زمان‌بندی‌شده.'),
+        HELP_INTERVAL,
+        HELP_WINDOW,
+    )),
+    'panel': ('💻 منابع و تنظیمات پنل', '💻 منابع و پنل', (
+        ('/resources', f'نمایش مصرف فعلی و بیشینهٔ {ltr("RAM")}، زمان روشن بودن و، در صورت وجود داده، '
+                       f'آمار مدت، {ltr("CPU")} و {ltr("RAM")} آخرین بررسی و میانگین بررسی‌های اخیر.'),
+        ('/panel', f'نمایش آدرس پنل و وضعیت تنظیم کلید {ltr("API")}. مقدار کلید پوشانده می‌شود.'),
+        ('/setpanel url key', f'ذخیرهٔ نشانی و کلید {ltr("API")} پنل پاسارگارد در دیتابیس بات. '
+                              f'از نشانی {ltr("HTTPS")} استفاده کنید؛ {ltr("HTTP")} فقط برای تست محلی مجاز است.'),
+    )),
+    'tips': ('💡 نکات مهم و کاربردی', '💡 نکات کاربردی', ()),
+}
 
-/status یا /details  وضعیت و آخرین نتیجه
-/ping              بررسی پاسخ‌گویی بات بدون درخواست به پنل
-/check             بررسی فوری
-/limit 2           سقف پیش‌فرض IPهای یکتا (۱ تا ۲۰)
-/interval 60       فاصله اسکن + بازه جمع‌آوری را با هم روی ۶۰ ثانیه تنظیم می‌کند (۳۰ تا ۳۶۰۰)
-/window 120       تنظیم مستقل بازه برای حالت پیشرفته؛ با /interval بعدی دوباره همگام می‌شود
-/consecutive 2     تعداد بررسی متوالی قبل از قطع (۱ تا ۵)
-/mode dry          فقط گزارش؛ بدون قطع کاربر
-/mode live         فعال‌سازی قطع خودکار (با مسئولیت مدیر)
-/pause             متوقف‌کردن اسکن‌های زمان‌بندی‌شده
-/resume            فعال‌کردن اسکن زمان‌بندی‌شده
-/override username 3   سقف اختصاصی کاربر
-/unoverride username    حذف سقف اختصاصی
-/exempt username   مستثنی‌کردن کاربر
-/unexempt username  حذف استثنا
-/exceptions        نمایش استثناها و حدود اختصاصی
-/user username     IPهای الان و IPهای ثبت‌شده در بازه برای یک کاربر
-/blocks            فهرست اکانت‌هایی که بات قطع کرده
-/enable username   فعال‌سازی مجدد فقط کاربری که بات قطع کرده
 
- /resources         نمایش مصرف RAM و CPU بات (آخرین بررسی + میانگین بررسی‌های اخیر)
-                    بعد از هر /check همین اعداد به نتیجه بررسی اضافه میشود
+def help_keyboard(page: str):
+    prefix = f'help:{token_hex(8)}:'
+    button = management_button
+    if page == 'guide':
+        categories = [button(label, callback_data=prefix + key)
+                      for key, (_, label, _) in HELP_CATEGORIES.items()]
+        rows = [categories[index:index + 2] for index in range(0, len(categories), 2)]
+        rows.append([button('↩️ بازگشت به منوی اصلی', callback_data=prefix + 'home')])
+    else:
+        rows = [
+            [button('↩️ بازگشت به راهنمای تنظیمات', callback_data=prefix + 'guide')],
+            [button('🏠 منوی اصلی', callback_data=prefix + 'home')],
+        ]
+    return InlineKeyboardMarkup(rows)
 
- /panel             نمایش تنظیمات فعلی پنل
- /setpanel url key  ذخیره آدرس و کلید پنل در دیتابیس بات
 
- نکته: /interval 360 فقط فاصله و بازه شمارش را هر دو ۳۶۰ می‌کند؛ به معنی خواندن تاریخچهٔ واقعی ۳۶۰ ثانیه گذشته از Xray نیست. بات فقط IPهای دیده‌شده در اسکن‌ها را به خاطر می‌سپارد و اتصال بین دو اسکن ممکن است ثبت نشود. برای پوشش بهتر ابتدا /interval 60 و سپس /window 360 را بفرستید، یا ثبت لاگ سمت نود راه‌اندازی کنید. پیش از live روی یک حساب آزمایشی تست کنید.''' 
+def help_example(command: str) -> str:
+    return ltr(f'<code>{escape(command)}</code>')
+
+
+def help_category_html(page: str) -> str:
+    title, _, entries = HELP_CATEGORIES[page]
+    if page == 'tips':
+        body = [
+            f'<b>بازهٔ جمع‌آوری {ltr("IP")}</b>\n'
+            f'بات به تاریخچهٔ واقعی اتصالات {ltr("Xray")} دسترسی ندارد. فقط {ltr("IP")}های مشاهده‌شده '
+            'در بررسی‌ها را ثبت می‌کند و ممکن است اتصال‌های بین دو بررسی ثبت نشوند.',
+            '<b>تنظیم پیشنهادی</b>\n'
+            'برای پوشش بهتر، این دو فرمان را به‌ترتیب بفرستید:\n'
+            f'{help_example("/interval 60")}\n{help_example("/window 360")}\n'
+            'برای ثبت اتصال‌های بین بررسی‌ها، ثبت لاگ را جداگانه روی نود راه‌اندازی کنید.',
+            '<b>حالت آزمایشی</b>\nپیش از فعال‌سازی قطع خودکار، عملکرد بات را روی یک حساب آزمایشی بررسی کنید.',
+            '<b>ورود اطلاعات</b>\nفرمان‌های نیازمند ورودی را می‌توانید بدون آرگومان در پیام خصوصی بات بفرستید '
+            'و اطلاعات لازم را در مرحلهٔ بعد وارد کنید. برای بررسی یک کاربر، پنل باید از قبل تنظیم شده باشد.',
+            f'<b>لغو عملیات</b>\n{help_example("/cancel")}\nلغو ورود اطلاعات و بازگشت به داشبورد.',
+        ]
+    else:
+        body = [f'{help_example(command)}\n{escape(description)}' for command, description in entries]
+    return '\n\n'.join([f'<b>{escape(title)}</b>', HELP_SEPARATOR, *body, HELP_SEPARATOR])
 
 
 def arg_username(raw: str) -> str:
@@ -518,7 +611,7 @@ INPUT_PROMPTS = {
 
 
 def cancel_keyboard():
-    return InlineKeyboardMarkup([[InlineKeyboardButton('↩️ لغو و بازگشت', callback_data='cancel_input')]])
+    return InlineKeyboardMarkup([[management_button('↩️ لغو و بازگشت', callback_data='cancel_input')]])
 
 
 async def ask_input(update: Update, command: str, *, invalid: bool = False):
@@ -555,7 +648,16 @@ async def resources_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if authorized(update):
-        await send_sponsored(update, HELP, buttons=menu())
+        categories = '\n'.join(title for title, _, _ in HELP_CATEGORIES.values())
+        body = '\n\n'.join((
+            HELP_SEPARATOR,
+            'از طریق بخش‌های زیر می‌توانید با دستورات مدیریتی ربات و نحوهٔ استفاده از آن‌ها آشنا شوید.',
+            categories,
+            HELP_SEPARATOR,
+            'برای مشاهدهٔ دستورات، بخش موردنظر را انتخاب کنید.',
+        ))
+        await send_sponsored(update, f'{HELP_TITLE}\n\n{body}', buttons=help_keyboard('guide'),
+                             html=f'<b>{escape(HELP_TITLE)}</b>\n\n{escape(body)}')
 
 
 async def notify_admins(app: Application, message: str, *, html: bool = False):
@@ -566,6 +668,39 @@ async def notify_admins(app: Application, message: str, *, html: bool = False):
         except Exception as exc:
             record_failure(log, exc, 'ارسال اعلان به مدیر در تلگرام')
     await asyncio.gather(*(one(admin_id) for admin_id in ADMIN_IDS if admin_id > 0))
+
+
+async def send_report(update: Update, text: str, **kwargs) -> bool:
+    if not authorized(update):
+        return False
+    chat = update.effective_chat
+    kwargs.pop('reply_markup', None)
+    try:
+        sent = await chat.send_message(text if kwargs.get('parse_mode') else text[:3900], **kwargs)
+    except BadRequest:
+        # A rejected sponsored payload may be retried by the existing renderer.
+        raise
+    except TelegramError as exc:
+        record_failure(log, exc, 'ارسال گزارش عملیاتی به تلگرام')
+        return False
+    if type(getattr(sent, 'message_id', None)) is not int or getattr(sent, 'chat_id', None) != chat.id:
+        log.warning('Telegram did not confirm delivery of the operational report')
+        return False
+    return True
+
+
+async def restore_after_report(update: Update, *, retry: str | None = None, replace: bool = False):
+    view = current_interaction(update)
+    if view.revision != view.session.revision:
+        await delete_admin_input(update)
+        return
+    try:
+        if retry:
+            await ask_input(update, retry)
+        else:
+            await show_dashboard(update, sponsor=False, replace=replace)
+    except Exception as exc:
+        record_failure(log, exc, 'بازگرداندن داشبورد پس از گزارش عملیاتی')
 
 
 def error_message(title: str, failure: Failure) -> str:
@@ -582,12 +717,13 @@ def error_message(title: str, failure: Failure) -> str:
     return '\n'.join(lines)
 
 
-async def operation_error(update: Update, exc: BaseException, title: str, stage: str, *, retry: str | None = None):
+async def operation_error(update: Update, exc: BaseException, title: str, stage: str, *,
+                          retry: str | None = None, replace: bool = False):
     failure = record_failure(log, exc, stage)
     if authorized(update) and update.effective_message:
         try:
-            await respond(update, error_message(title, failure), parse_mode=ParseMode.HTML,
-                          pending=retry, reply_markup=cancel_keyboard() if retry else None)
+            if await send_report(update, error_message(title, failure), parse_mode=ParseMode.HTML):
+                await restore_after_report(update, retry=retry, replace=replace)
         except Exception as send_error:
             record_failure(log, send_error, 'ارسال گزارش خطا به تلگرام')
 
@@ -670,7 +806,7 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
         record_failure(log, exc, 'ارسال نتیجهٔ بررسی دستی')
         return False
     except Exception as exc:
-        await operation_error(update, exc, 'بررسی کاربران ناموفق بود', 'آماده‌سازی گزارش بررسی دستی')
+        await operation_error(update, exc, 'بررسی کاربران ناموفق بود', 'آماده‌سازی گزارش بررسی دستی', replace=True)
         return False
     finally:
         if view.session.scan_revision == view.revision:
@@ -681,17 +817,17 @@ async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
 async def show_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, view: Interaction) -> bool:
     async def progress():
         try:
-            await respond(update, '<b>⏳ بررسی کاربران در حال انجام است</b>\n\nنتیجه در همین پیام نمایش داده می‌شود.',
-                          parse_mode=ParseMode.HTML)
+            view.editing = view.session.message is not None
+            await respond(update, '<b>⏳ بررسی کاربران در حال انجام است</b>\n\nنتیجه در پیامی جداگانه ارسال می‌شود.',
+                          parse_mode=ParseMode.HTML, cleanup_input=False)
         except TelegramError as exc:
             record_failure(log, exc, 'نمایش پیشرفت بررسی دستی')
 
     try:
         result, sample = await perform_check(context.application, on_start=progress)
     except Exception as exc:
-        await operation_error(update, exc, 'بررسی کاربران ناموفق بود', 'آماده‌سازی یا ثبت نتیجهٔ بررسی دستی')
-        return False
-    if view.revision != view.session.revision:
+        await operation_error(update, exc, 'بررسی کاربران ناموفق بود',
+                              'آماده‌سازی یا ثبت نتیجهٔ بررسی دستی', replace=True)
         return False
     if result.busy:
         await respond(update, SCAN_BUSY, parse_mode=ParseMode.HTML)
@@ -701,7 +837,7 @@ async def show_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, view: In
         return False
     if result.errors:
         unique = list({failure.signature: failure for failure in result.errors}.values())
-        await respond(update, scan_error_message(result, unique), parse_mode=ParseMode.HTML)
+        delivered = await send_report(update, scan_error_message(result, unique), parse_mode=ParseMode.HTML)
     else:
         info = ''
         if result.unknown:
@@ -712,10 +848,19 @@ async def show_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, view: In
                    f'{RESOURCES.activity_text(sample).translate(PERSIAN_DIGITS)}')
         html = f'<b>{title}</b>{escape(details)}'
         if result.unknown and not result.sampled:
-            await respond(update, html, parse_mode=ParseMode.HTML)
+            delivered = await send_report(update, html, parse_mode=ParseMode.HTML)
         else:
-            await send_sponsored(update, title + details, html=html, limited=True)
-    return True
+            delivered = False
+
+            async def send_result(text, **kwargs):
+                nonlocal delivered
+                delivered = await send_report(update, text, **kwargs)
+                return delivered
+
+            await send_sponsored(update, title + details, html=html, send=send_result, limited=True)
+    if delivered:
+        await restore_after_report(update, replace=True)
+    return delivered
 
 
 async def scheduled(context: ContextTypes.DEFAULT_TYPE):
@@ -952,7 +1097,11 @@ async def enable_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ask_input(update, 'enable', invalid=bool(context.args))
         return
     try:
-        await respond(update, await MONITOR.enable_blocked(name))
+        result = await MONITOR.enable_blocked(name)
+        if result == PANEL_NOT_CONFIGURED:
+            await respond(update, result)
+        elif await send_report(update, result):
+            await restore_after_report(update)
     except Exception as exc:
         stage = 'خواندن یا ثبت وضعیت حساب در دیتابیس' if isinstance(exc, sqlite3.Error) else 'فعال‌سازی حساب در پنل'
         await operation_error(update, exc, 'فعال‌سازی کاربر ناموفق بود', stage)
@@ -969,24 +1118,37 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return
     query = update.callback_query
-    code = query.data or ''
+    action = query.data if isinstance(query.data, str) else ''
+    code = action.removeprefix(MANAGEMENT_PREFIX)
     key, _, value = code.partition(':')
+    help_page = value.rpartition(':')[2] if key == 'help' and value else ''
     source = update.effective_message
     session = dashboard_session(update)
     source_id = getattr(source, 'message_id', None)
     own_message = not isinstance(source, Message) or (
         source.from_user is not None and source.from_user.id == context.bot.id
     )
+    visible_help = session.help_actions
+    if visible_help is None:
+        visible_help = help_actions(getattr(session.message or source, 'reply_markup', None))
+    allowed = (action in visible_help if visible_help
+               else code in CALLBACK_VIEWS or code == 'check' or key in CALLBACK_SETTINGS)
+    # After a restart, older keyboards may belong to reports from previous versions.
     actionable = (
-        own_message and type(source_id) is int and getattr(source, 'chat_id', None) == update.effective_chat.id
-        and (session.message is None or session.message.message_id == source_id)
-        and (code in CALLBACK_VIEWS or code == 'check' or key in CALLBACK_SETTINGS)
+        action.startswith(MANAGEMENT_PREFIX) and own_message and type(source_id) is int
+        and getattr(source, 'chat_id', None) == update.effective_chat.id
+        and (session.message.message_id == source_id if session.message is not None
+             else action in management_actions(getattr(source, 'reply_markup', None)))
+        and allowed
     )
     repeated_scan = (actionable and code == 'check'
                      and session.scan_revision is not None and session.scan_revision == session.revision)
     view = begin_interaction(update, session) if actionable and not repeated_scan else None
-    if view is not None and code == 'check':
-        session.scan_revision = view.revision
+    if view is not None:
+        if session.message is None:
+            session.message = source
+        if code == 'check':
+            session.scan_revision = view.revision
     try:
         if repeated_scan:
             await query.answer(text=SCAN_BUSY.replace('<b>', '').replace('</b>', ''))
@@ -1000,6 +1162,13 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if code == 'check':
             context.application.create_task(check_command(update, context), update=update)
+        elif help_page == 'home':
+            await status(update, context)
+        elif help_page == 'guide':
+            await help_command(update, context)
+        elif help_page in HELP_CATEGORIES:
+            await respond(update, help_category_html(help_page), reply_markup=help_keyboard(help_page),
+                          parse_mode=ParseMode.HTML)
         elif code in CALLBACK_VIEWS:
             await CALLBACK_VIEWS[code](update, context)
         else:
@@ -1033,7 +1202,8 @@ async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
         record_failure(log, exc, 'پردازش رویداد تلگرام')
         return
     if update.callback_query:
-        command = (update.callback_query.data or '').partition(':')[0]
+        action = update.callback_query.data
+        command = action.removeprefix(MANAGEMENT_PREFIX).partition(':')[0] if isinstance(action, str) else ''
     else:
         text = getattr(update.effective_message, 'text', '') or ''
         command = text.partition(' ')[0].partition('@')[0].removeprefix('/')

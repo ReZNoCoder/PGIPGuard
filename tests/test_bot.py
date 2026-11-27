@@ -1,4 +1,5 @@
 import asyncio
+import re
 import tempfile
 import time
 import unittest
@@ -7,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from telegram import Chat, Message, User
+from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 from telegram.error import BadRequest, NetworkError, RetryAfter
 
 import bot
@@ -22,8 +23,10 @@ class PanelCommandTests(unittest.IsolatedAsyncioTestCase):
         self.monitor = SimpleNamespace(lock=asyncio.Lock())
         self.reply = AsyncMock(return_value=SimpleNamespace(message_id=2, chat_id=101, delete=AsyncMock()))
         self.update = SimpleNamespace(effective_user=SimpleNamespace(id=101),
-                                      effective_chat=SimpleNamespace(type='private', id=101),
+                                      effective_chat=SimpleNamespace(type='private', id=101, send_message=AsyncMock(
+                                          return_value=SimpleNamespace(message_id=3, chat_id=101))),
                                       effective_message=SimpleNamespace(message_id=1, chat_id=101,
+                                                                         from_user=User(101, 'Admin', False),
                                                                          reply_text=self.reply, delete=AsyncMock()),
                                       callback_query=None)
         patches = patch.multiple(bot, STORE=self.store, PANEL=self.old_panel,
@@ -48,7 +51,7 @@ class PanelCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(bot.PANEL, self.old_panel)
         self.assertIs(bot.MONITOR, self.monitor)
         self.old_panel.close.assert_not_awaited()
-        self.assertIn('تنظیم پنل ناموفق بود', self.update.effective_message.reply_text.await_args.args[0])
+        self.assertIn('تنظیم پنل ناموفق بود', self.update.effective_chat.send_message.await_args.args[0])
 
     async def test_active_scan_keeps_its_panel_connection(self):
         context = SimpleNamespace(args=['https://new.example.test', 'test-key'])
@@ -92,35 +95,39 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patches.stop)
         self.message_id = 0
         self.send = AsyncMock(side_effect=self.confirm_delivery)
-        self.message = self.make_message()
+        self.report = AsyncMock(side_effect=self.confirm_delivery)
+        self.message = self.make_message(admin=True)
         self.query = SimpleNamespace(data='', answer=AsyncMock(), edit_message_text=AsyncMock())
         self.update = SimpleNamespace(effective_user=SimpleNamespace(id=101),
-                                      effective_chat=SimpleNamespace(type='private', id=101),
+                                      effective_chat=SimpleNamespace(type='private', id=101, send_message=self.report),
                                       effective_message=self.message, callback_query=None)
         self.context = SimpleNamespace(application=Mock())
         self.context.application.job_queue.get_jobs_by_name.return_value = ()
         self.tasks = []
         self.context.application.create_task.side_effect = self.create_task
 
-    def make_message(self, text=None, chat_id=101):
+    def make_message(self, text=None, chat_id=101, *, admin=False, reply_markup=None):
         self.message_id += 1
         return SimpleNamespace(message_id=self.message_id, chat_id=chat_id, text=text,
-                               reply_text=self.send, edit_text=AsyncMock(), delete=AsyncMock())
+                               reply_text=self.send, edit_text=AsyncMock(), delete=AsyncMock(),
+                               from_user=User(chat_id, 'Admin', False) if admin else User(500, 'PGIPGuard', True),
+                               reply_markup=reply_markup)
 
     async def confirm_delivery(self, *args, **kwargs):
-        return self.make_message(chat_id=self.update.effective_chat.id)
+        return self.make_message(chat_id=self.update.effective_chat.id, reply_markup=kwargs.get('reply_markup'))
 
     def create_task(self, coro, **kwargs):
         task = asyncio.create_task(coro)
         self.tasks.append(task)
         return task
 
-    async def press(self, data, *, wait=True, source=None):
+    async def press(self, data, *, wait=True, source=None, legacy=False):
         before = len(self.tasks)
-        self.query.data = data
+        self.query.data = data if legacy or data.startswith(bot.MANAGEMENT_PREFIX) else bot.MANAGEMENT_PREFIX + data
         event = SimpleNamespace(**vars(self.update))
         event.callback_query = self.query
-        event.effective_message = source or bot.dashboard_session(self.update).message or self.make_message()
+        event.effective_message = (source or bot.dashboard_session(self.update).message
+                                   or self.make_message(reply_markup=bot.menu()))
         await bot.callback(event, self.context)
         if wait and len(self.tasks) > before:
             await self.tasks[-1]
@@ -130,7 +137,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def type_message(self, text):
         event = SimpleNamespace(**vars(self.update))
-        event.effective_message = self.make_message(text, self.update.effective_chat.id)
+        event.effective_message = self.make_message(text, self.update.effective_chat.id, admin=True)
         await bot.text_input(event, self.context)
         return event.effective_message
 
@@ -157,7 +164,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.press(callback_data)
             keyboard = self.query.edit_message_text.await_args.kwargs['reply_markup']
-            self.assertEqual({button.callback_data for row in keyboard.inline_keyboard
+            self.assertEqual({button.callback_data.removeprefix(bot.MANAGEMENT_PREFIX) for row in keyboard.inline_keyboard
                               for button in row if button.text.endswith(' ✓')}, expected)
         self.context.application.job_queue.run_repeating.assert_called_once()
         await self.press('pause')
@@ -171,9 +178,23 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_check_callback_distinguishes_zero_from_missing_and_keeps_its_report(self):
         self.monitor.panel = SimpleNamespace(users=AsyncMock(return_value=[]))
-        await self.press('check')
-        self.message.reply_text.assert_not_awaited()
-        progress, report = self.query.edit_message_text.await_args_list
+        old = self.make_message(reply_markup=bot.menu())
+        saved = self.make_message()
+        refreshed = self.make_message(reply_markup=bot.menu())
+        self.report.return_value = saved
+        self.report.side_effect = None
+
+        async def send_dashboard(*args, **kwargs):
+            old.delete.assert_not_awaited()
+            self.report.assert_awaited_once()
+            self.assertIs(bot.dashboard_session(self.update).message, old)
+            return refreshed
+
+        self.send.side_effect = send_dashboard
+        await self.press('check', source=old)
+        self.query.edit_message_text.assert_awaited_once()
+        progress = self.query.edit_message_text.await_args
+        report = self.report.await_args
         self.assertIn('در حال انجام است', progress.args[0])
         text = report.args[0]
         self.assertIn('کاربران مشمول بررسی: ۰', text)
@@ -181,8 +202,14 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('CPU ۰٫۰٪', text)
         self.assertIn('۴۸٫۴MB (۰٫۶٪)', text)
         self.assertIn('UTC\u2069', text)
-        for call in (progress, report):
+        self.assertIsNone(report.kwargs.get('reply_markup'))
+        for call in (progress, self.send.await_args):
             self.assertEqual([len(row) for row in call.kwargs['reply_markup'].inline_keyboard], [3, 3, 2, 3, 2, 1])
+        self.assertIs(bot.dashboard_session(self.update).message, refreshed)
+        old.delete.assert_awaited_once()
+        await self.press('status')
+        saved.delete.assert_not_awaited()
+        saved.edit_text.assert_not_awaited()
 
     async def test_failed_scan_does_not_report_zero_users(self):
         self.monitor.panel = SimpleNamespace(users=AsyncMock(side_effect=PanelHTTPError('GET', '/api/users', 503)))
@@ -192,6 +219,30 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('نتیجهٔ بررسی در دسترس نیست.', text)
         self.assertIn('خطاها: ۱', text)
         self.assertNotIn('بررسی‌شده:', text)
+
+    async def test_scan_delivery_failure_leaves_the_previous_dashboard_and_admin_command(self):
+        self.monitor.panel = SimpleNamespace(users=AsyncMock(return_value=[]))
+        for failing in (self.report, self.send):
+            with self.subTest(failing='report' if failing is self.report else 'dashboard'):
+                previous = self.make_message(reply_markup=bot.menu())
+                command = self.make_message('/check', admin=True)
+                self.update.effective_message = command
+                session = bot.dashboard_session(self.update)
+                session.message = previous
+                saved = self.make_message()
+                self.report.reset_mock(side_effect=True)
+                self.report.return_value = saved
+                self.send.reset_mock(side_effect=True)
+                failing.side_effect = NetworkError('Delivery outcome unknown')
+                with self.assertLogs('pg_guard', 'ERROR'):
+                    await bot.run_command(self.update, self.context, handler=bot.check_command)
+                    await self.tasks[-1]
+                previous.edit_text.assert_awaited_once()
+                previous.delete.assert_not_awaited()
+                command.delete.assert_not_awaited()
+                saved.delete.assert_not_awaited()
+                self.assertIs(session.message, previous)
+                self.assertEqual(self.send.await_count, int(failing is self.send))
 
     async def test_missing_ram_does_not_display_a_zero_value(self):
         self.monitor.panel = SimpleNamespace(users=AsyncMock(return_value=[]))
@@ -212,14 +263,142 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.message.reply_text.assert_not_awaited()
 
     async def test_resources_and_help_still_open_their_own_views(self):
-        for data, expected in (('resources', 'مصرف منابع بات'), ('help', 'دستورات مدیریت')):
+        for data, expected in (('resources', 'مصرف منابع بات'), ('help', bot.HELP_TITLE)):
             await self.press(data)
             self.assertIn(expected, self.query.edit_message_text.await_args.args[0])
         self.assertEqual(self.query.answer.await_count, 2)
         self.message.reply_text.assert_not_awaited()
 
+    def help_button(self, page):
+        markup = self.query.edit_message_text.await_args.kwargs['reply_markup']
+        return next(button.callback_data for row in markup.inline_keyboard for button in row
+                    if button.callback_data.endswith(f':{page}'))
+
+    async def test_help_categories_edit_the_dashboard_and_restore_its_original_keyboard(self):
+        await self.press('help')
+        initial = bot.dashboard_session(self.update).message
+        markup = self.query.edit_message_text.await_args.kwargs['reply_markup']
+        self.assertEqual([len(row) for row in markup.inline_keyboard], [2, 2, 2, 1])
+        self.assertIn(f'<b>{bot.HELP_TITLE}</b>', self.query.edit_message_text.await_args.args[0])
+        commands = set()
+        for page, (title, _, _) in bot.HELP_CATEGORIES.items():
+            with self.subTest(page=page):
+                button = self.help_button(page)
+                self.assertLessEqual(len(button.encode()), 64)
+                await self.press(button)
+                rendered = self.query.edit_message_text.await_args
+                self.assertIn(f'<b>{title}</b>', rendered.args[0])
+                self.assertEqual(rendered.kwargs['parse_mode'], 'HTML')
+                self.assertLess(len(rendered.args[0]), 4096)
+                examples = re.findall(r'^\u2066<code>(/[^<]+)</code>\u2069$', rendered.args[0], re.MULTILINE)
+                self.assertTrue(examples)
+                commands.update(example[1:].split()[0] for example in examples)
+                keyboard = rendered.kwargs['reply_markup'].inline_keyboard
+                self.assertEqual([row[0].callback_data.split(':')[-1] for row in keyboard], ['guide', 'home'])
+                self.assertEqual([len(row) for row in keyboard], [1, 1])
+                await self.press(self.help_button('guide'))
+                self.assertIn(bot.HELP_TITLE, self.query.edit_message_text.await_args.args[0])
+        self.assertEqual(commands, set(bot.COMMANDS))
+        for page in ('guide', 'status'):
+            if page != 'guide':
+                await self.press('help')
+                await self.press(self.help_button(page))
+            await self.press(self.help_button('home'))
+            dashboard = self.query.edit_message_text.await_args
+            for title in (bot.DASHBOARD_TITLE, *bot.DASHBOARD_HEADINGS):
+                self.assertIn(f'<b>{title}</b>', dashboard.args[0])
+            self.assertEqual(dashboard.kwargs['reply_markup'], bot.menu())
+        self.assertIs(bot.dashboard_session(self.update).message, initial)
+        self.send.assert_not_awaited()
+        initial.delete.assert_not_awaited()
+
+    async def test_help_acknowledges_old_buttons_without_reopening_pages_or_changing_settings(self):
+        await self.press('help')
+        old_ip = self.help_button('ip')
+        await self.press(old_ip)
+        old_back = self.help_button('guide')
+        await self.press(old_back)
+        edits = self.query.edit_message_text.await_count
+        answers = self.query.answer.await_count
+        for stale in (old_ip, old_back, 'limit:3'):
+            await self.press(stale)
+        self.assertEqual(self.query.edit_message_text.await_count, edits)
+        self.assertEqual(self.query.answer.await_count, answers + 3)
+        self.assertEqual(self.store.number('limit'), 2)
+        self.send.assert_not_awaited()
+
+    async def test_help_can_resume_from_the_existing_message_after_a_restart(self):
+        self.context.bot = SimpleNamespace(id=500)
+        markup = bot.help_keyboard('guide')
+        source = Message(50, datetime.now(timezone.utc), Chat(101, 'private'),
+                         from_user=User(500, 'PGIPGuard', True), reply_markup=markup)
+        await self.press(markup.inline_keyboard[0][0].callback_data, source=source)
+        self.assertIn('<code>/status</code>', self.query.edit_message_text.await_args.args[0])
+        self.assertIs(bot.dashboard_session(self.update).message, source)
+        self.send.assert_not_awaited()
+
+    async def test_help_replacement_is_delivered_before_the_previous_message_is_deleted(self):
+        await self.press('help')
+        previous = bot.dashboard_session(self.update).message
+        category = self.help_button('status')
+        replacement = self.make_message()
+        self.query.edit_message_text.side_effect = BadRequest("Message can't be edited")
+
+        async def confirm(*args, **kwargs):
+            previous.delete.assert_not_awaited()
+            return replacement
+
+        self.send.side_effect = confirm
+        await self.press(category)
+        previous.delete.assert_awaited_once()
+        self.assertIs(bot.dashboard_session(self.update).message, replacement)
+        back = self.send.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data
+        self.query.edit_message_text.side_effect = None
+        edits = self.query.edit_message_text.await_count
+        await self.press(back, source=previous)
+        self.assertEqual(self.query.edit_message_text.await_count, edits)
+        await self.press(back, source=replacement)
+        self.assertIn(bot.HELP_TITLE, self.query.edit_message_text.await_args.args[0])
+        self.send.assert_awaited_once()
+
+    async def test_help_requires_a_private_authorized_administrator(self):
+        await self.press('help')
+        category = self.help_button('users')
+        self.query.answer.reset_mock()
+        self.query.edit_message_text.reset_mock()
+        self.sponsor_settings.reset_mock()
+        for user_id, chat_type in ((102, 'private'), (101, 'group')):
+            self.update.effective_user.id = user_id
+            self.update.effective_chat.type = chat_type
+            await self.press(category)
+            await bot.run_command(self.update, self.context, handler=bot.help_command)
+        self.query.answer.assert_not_awaited()
+        self.query.edit_message_text.assert_not_awaited()
+        self.sponsor_settings.assert_not_awaited()
+        self.send.assert_not_awaited()
+
+    async def test_help_preserves_the_dynamic_sponsor_only_on_the_landing_page(self):
+        link = 'https://example.test/?a=1&b=2'
+        self.sponsor_settings.return_value = ('Copy <&>', link)
+        self.store.set_panel_config('https://private-panel.example.test', 'private-key')
+        await bot.run_command(self.update, self.context, handler=bot.help_command)
+        landing = self.send.await_args.args[0]
+        suffix = '\n\n➖➖➖ <b>SPONSOR</b> ➖➖➖\n<a href="https://example.test/?a=1&amp;b=2">Copy &lt;&amp;&gt;</a>'
+        self.assertTrue(landing.endswith(suffix))
+        markup = self.send.await_args.kwargs['reply_markup']
+        self.sponsor_settings.reset_mock()
+        await self.press(markup.inline_keyboard[2][0].callback_data)
+        category = self.query.edit_message_text.await_args.args[0]
+        self.assertIn('<code>/setpanel url key</code>', category)
+        for private in ('SPONSOR', 'Copy', 'private-panel.example.test', 'private-key'):
+            self.assertNotIn(private, category)
+        self.sponsor_settings.assert_not_awaited()
+        await self.press(self.help_button('guide'))
+        self.assertTrue(self.query.edit_message_text.await_args.args[0].endswith(suffix))
+        self.assertEqual(bot._sponsor_report_until, {})
+
     async def test_dashboard_sends_a_reply_when_the_source_cannot_be_edited(self):
-        old = self.make_message()
+        old = self.make_message(reply_markup=bot.menu())
         order = []
         replacement = self.make_message()
 
@@ -275,7 +454,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.pending, 'limit')
         retry = session.message
         markup = self.send.await_args.kwargs['reply_markup']
-        self.assertEqual(markup.inline_keyboard[0][0].callback_data, 'cancel_input')
+        self.assertEqual(markup.inline_keyboard[0][0].callback_data, 'pg:cancel_input')
         correct = await self.type_message('۳')
         self.assertIsNone(session.pending)
         self.assertEqual(self.store.number('limit'), 3)
@@ -359,8 +538,9 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             finish.set()
             await asyncio.gather(*self.tasks)
         self.assertEqual(self.query.edit_message_text.await_count, 2)
-        self.assertIn('دستورات مدیریت', self.query.edit_message_text.await_args.args[0])
+        self.assertIn(bot.HELP_TITLE, self.query.edit_message_text.await_args.args[0])
         self.assertTrue(self.monitor.last.listed)
+        self.assertIn('نتیجهٔ بررسی کاربران', self.report.await_args.args[0])
         self.send.assert_not_awaited()
 
     async def test_separate_admin_dashboards_and_notifications_stay_independent(self):
@@ -423,6 +603,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 await bot.scheduled(self.context)
             alert.assert_not_awaited()
         self.message.reply_text.assert_not_awaited()
+        self.report.assert_not_awaited()
         self.assertEqual(self.query.edit_message_text.await_args.args[0], bot.SCAN_BUSY)
         self.assertIs(self.monitor.last, previous)
         self.assertIsNone(self.resources.last())
@@ -435,7 +616,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             online_ips=AsyncMock(side_effect=[({'192.0.2.1'}, 1), PanelHTTPError('GET', '/nodes', 403)]),
         )
         await self.press('check')
-        message = self.query.edit_message_text.await_args.args[0]
+        message = self.report.await_args.args[0]
+        self.assertIsNone(self.report.await_args.kwargs.get('reply_markup'))
         self.assertIn('بخشی از بررسی کاربران ناموفق بود', message)
         self.assertIn('بررسی‌شده: ۱ | بدون داده: ۰', message)
         self.assertIn('دریافت آدرس‌های IP از نودها', message)
@@ -462,7 +644,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             online_ips=AsyncMock(return_value=(set(), 0)),
         )
         await self.press('check')
-        message = self.query.edit_message_text.await_args.args[0]
+        message = self.report.await_args.args[0]
         self.assertIn('بررسی‌شده: ۰ | بدون داده: ۱', message)
         self.assertNotIn('ناموفق', message)
         self.assertIn('Xray', message)
@@ -473,6 +655,66 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             await bot.notify_admins(self.context.application, '<b>diagnostic</b>', html=True)
         delivered = self.context.application.bot.send_message.await_args_list
         self.assertEqual({call.kwargs['chat_id'] for call in delivered}, {101, 102})
+        self.assertTrue(all(call.kwargs.get('reply_markup') is None for call in delivered))
+
+    async def test_restart_does_not_adopt_legacy_reports_or_notifications(self):
+        legacy_markup = InlineKeyboardMarkup([[InlineKeyboardButton('وضعیت', callback_data='status')]])
+        notice = self.make_message('Critical notification')
+        legacy_report = self.make_message('Previous scan report', reply_markup=legacy_markup)
+        await bot.notify_admins(SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=notice))),
+                                'Critical notification')
+        bot._dashboards.clear()
+        await self.press('status', source=legacy_report, legacy=True)
+        await self.press('status', source=notice)
+        self.assertIsNone(bot.dashboard_session(self.update).message)
+        self.query.edit_message_text.assert_not_awaited()
+        await bot.run_command(self.update, self.context, handler=bot.start)
+        await self.press('status')
+        self.query.edit_message_text.assert_awaited_once()
+        for permanent in (notice, legacy_report):
+            permanent.delete.assert_not_awaited()
+            permanent.edit_text.assert_not_awaited()
+
+    async def test_error_from_text_input_preserves_diagnostic_and_replaces_only_temporary_messages(self):
+        self.context.args = []
+        await bot.run_command(self.update, self.context, handler=bot.setpanel_command)
+        session = bot.dashboard_session(self.update)
+        prompt = session.message
+        diagnostic = self.make_message()
+        self.report.return_value = diagnostic
+        self.report.side_effect = None
+        with self.assertLogs('pg_guard', 'ERROR'):
+            user_input = await self.type_message('http://panel.example.test private-key')
+        text = self.report.await_args.args[0]
+        for field in ('دلیل خطا', 'مرحله', 'زمان', 'راهکار پیشنهادی'):
+            self.assertIn(field, text)
+        self.assertNotIn('private-key', text)
+        self.assertIsNone(self.report.await_args.kwargs.get('reply_markup'))
+        self.assertEqual(session.pending, 'setpanel')
+        self.assertIsNot(session.message, diagnostic)
+        prompt.delete.assert_awaited_once()
+        user_input.delete.assert_awaited_once()
+        await self.press('cancel_input')
+        diagnostic.delete.assert_not_awaited()
+        diagnostic.edit_text.assert_not_awaited()
+
+    async def test_user_reactivation_is_preserved_without_a_keyboard(self):
+        self.store.block(42, 'alice', {'192.0.2.1'}, 1)
+        self.monitor.panel = SimpleNamespace(
+            user=AsyncMock(return_value={'id': 42, 'status': 'disabled'}), enable=AsyncMock(),
+        )
+        report = self.make_message()
+        self.report.return_value = report
+        self.report.side_effect = None
+        self.context.args = ['alice']
+        await bot.run_command(self.update, self.context, handler=bot.enable_command)
+        self.monitor.panel.enable.assert_awaited_once_with('alice', uid=42)
+        self.assertIn('alice', self.report.await_args.args[0])
+        self.assertIsNone(self.report.await_args.kwargs.get('reply_markup'))
+        self.assertIsNot(bot.dashboard_session(self.update).message, report)
+        self.message.delete.assert_awaited_once()
+        await self.press('status')
+        report.delete.assert_not_awaited()
 
     async def test_single_user_error_reports_its_stage_and_never_echoes_credentials(self):
         failure = PanelHTTPError('GET', '/api/user/example', 401)
@@ -481,7 +723,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.context.args = ['example']
         with patch.object(bot, 'PANEL', panel), self.assertLogs('pg_guard', 'ERROR') as records:
             await bot.one_user(self.update, self.context)
-        message = self.message.reply_text.await_args.args[0]
+        message = self.report.await_args.args[0]
+        self.assertIsNone(self.report.await_args.kwargs.get('reply_markup'))
         self.assertIn('بررسی کاربر ناموفق بود', message)
         self.assertIn('دریافت حساب کاربر از پنل', message)
         for output in (message, '\n'.join(records.output)):
@@ -495,6 +738,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             message = self.message.reply_text.await_args.args[0]
             self.assertEqual(message.count('<b>SPONSOR</b>'), 1)
             self.assertTrue(message.endswith('\nSponsor copy'))
+        guide = self.send.await_args.kwargs['reply_markup'].inline_keyboard
+        await self.press(guide[-1][0].callback_data)
         self.sponsor_settings.reset_mock()
         for data in ('limit:3', 'window:300', 'interval:120', 'pause', 'resume'):
             await self.press(data)
@@ -506,10 +751,10 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.monitor.panel = SimpleNamespace(users=AsyncMock(return_value=[]))
         before = time.monotonic()
         await self.press('check')
-        call = self.query.edit_message_text.await_args
+        call = self.report.await_args
         self.assertIn('<b>نتیجهٔ بررسی کاربران</b>', call.args[0])
         self.assertTrue(call.args[0].endswith('<a href="https://example.test">Sponsor copy</a>'))
-        self.assertIsNotNone(call.kwargs['reply_markup'])
+        self.assertIsNone(call.kwargs.get('reply_markup'))
         deadline = bot._sponsor_report_until[(101, 101)]
         self.assertGreaterEqual(deadline, before + 1800)
         self.assertLessEqual(deadline, time.monotonic() + 1800)
@@ -519,7 +764,22 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         await bot.resources_command(self.update, self.context)
         self.assertIn('<b>SPONSOR</b>', self.message.reply_text.await_args.args[0])
         await self.press('check')
-        self.assertNotIn('SPONSOR', self.query.edit_message_text.await_args.args[0])
+        self.assertNotIn('SPONSOR', self.report.await_args.args[0])
+
+    async def test_scan_sponsor_rejection_preserves_a_plain_report_and_does_not_start_cooldown(self):
+        self.sponsor_settings.return_value = ('Sponsor copy', '')
+        self.monitor.panel = SimpleNamespace(users=AsyncMock(return_value=[]))
+        old = self.make_message(reply_markup=bot.menu())
+        permanent = self.make_message()
+        self.report.side_effect = [BadRequest('Telegram rejected sponsor message'), permanent]
+        await self.press('check', source=old)
+        sponsored, fallback = self.report.await_args_list
+        self.assertIn('SPONSOR', sponsored.args[0])
+        self.assertNotIn('SPONSOR', fallback.args[0])
+        self.assertTrue(all(call.kwargs.get('reply_markup') is None for call in (sponsored, fallback)))
+        self.assertEqual(bot._sponsor_report_until, {})
+        old.delete.assert_awaited_once()
+        permanent.delete.assert_not_awaited()
 
     async def test_concurrent_requests_claim_once_and_only_count_successful_delivery(self):
         self.sponsor_settings.return_value = ('Sponsor copy', '')
@@ -599,6 +859,6 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             await bot.check_command(self.update, self.context)
             await bot.scheduled(self.context)
         self.assertNotIn('SPONSOR', alert.await_args.args[1])
-        for call in self.message.reply_text.await_args_list:
+        for call in self.message.reply_text.await_args_list + self.report.await_args_list:
             self.assertNotIn('SPONSOR', call.args[0])
         self.sponsor_settings.assert_not_awaited()

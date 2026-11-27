@@ -1,4 +1,4 @@
-# PGIPGuard — v3.9.0
+# PGIPGuard — v3.11.0
 
 [راهنمای فارسی](README.fa.md) · [MIT license](LICENSE) · [Changelog (Persian)](CHANGELOG.fa.md)
 
@@ -8,10 +8,10 @@ PGIPGuard is a Telegram bot for PasarGuard administrators. It samples IPs report
 
 Use a Linux server with `systemd`, `sudo`, Python 3.10 or newer, and access to Telegram and the panel. Online installation also requires `curl` and `tar`.
 
-This command installs the latest published version, `v3.9.0`:
+This command installs the latest published version, `v3.11.0`:
 
 ```bash
-installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/v3.9.0/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
+installer="$(curl -fsSL https://raw.githubusercontent.com/ReZNoCoder/PGIPGuard/v3.11.0/install.sh)" && [ -n "$installer" ] && sudo bash -c "$installer" -- install
 ```
 
 If you already have the source, run `sudo bash install.sh` from its directory. Enter the `@BotFather` token and the administrator's numeric Telegram user ID when prompted. Separate multiple IDs with commas. The default install directory is `/root/pasarguard-ip-guard`; use `--dir` to change it.
@@ -35,7 +35,8 @@ Verify the report against an online test account. Keep `dry` mode for reports on
 
 Management buttons update the current message. Send a command such as `/setpanel` without arguments to open its input prompt, or send `/cancel` to leave it. The bot cleans up admin input after it successfully sends a response.
 
-- `/status` shows the configuration and last scan, `/check` runs a scan, and `/help` lists settings commands.
+- `/status` shows the configuration and last scan, `/check` runs a scan, and `/help` opens the six-category settings guide.
+- Manual scan results, operational errors, and important alerts stay in chat as separate messages without buttons. After upgrading, send `/start` to open the new dashboard.
 - The defaults are two IPs and two consecutive violations. `/interval 60` sets both the scan interval and observation window to 60 seconds. Send `/window 120` afterwards if you want a different window.
 - Use `/user USERNAME` to inspect one user's observations and `/resources` for process metrics. `/enable USERNAME` only re-enables accounts disabled by this bot.
 - On the server, run `PGIPGuard` to open the service console. Options 2–4 start, stop, or restart the bot without a password for the configured Linux operator. To check why the bot isn't responding, run `sudo journalctl -u pasarguard-ip-guard -n 50 --no-pager`.
